@@ -126,6 +126,43 @@ Silnik, MCTS i GP nie mają zewnętrznych zależności — wystarczy biblioteka
 standardowa. Extras: `gui` (pygame-ce) dla frontendu, `rl` (torch, SB3) dla PPO;
 port C++ wymaga `pybind11` i kompilatora C++17.
 
+### Nowa maszyna
+
+Potrzebny Python >= 3.11 (testowane na 3.13) i git. Wyniki z `data/results/` są
+poza gitem — żeby zobaczyć raport bez liczenia, trzeba je skopiować osobno.
+
+```powershell
+git clone https://github.com/Urteusz/AutomatedPlaytestingMCTS.git
+cd AutomatedPlaytestingMCTS
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Na Linuksie/macOS: `python3 -m venv .venv`, a ścieżka interpretera to
+`.venv/bin/python`. Karta RTX 50xx wymaga torcha z CUDA 12.8 — przed
+`requirements.txt` wykonaj
+`pip install torch --index-url https://download.pytorch.org/whl/cu128`.
+
+Sprawdzenie, że wszystko działa:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe tools\validate_stage0.py
+```
+
+Port C++ jest opcjonalny (przyspiesza ewolucję GP i budżet UCB1). Wymaga
+kompilatora: na Windows Visual Studio Build Tools z „Desktop development with
+C++”, na Linuksie `g++`. Moduł `*.pyd`/`.so` nie jest w gicie, więc na nowej
+maszynie trzeba go zbudować i sprawdzić:
+
+```powershell
+.\.venv\Scripts\python.exe native\setup.py build_ext --inplace
+.\.venv\Scripts\python.exe native\difftest.py
+```
+
+Samo `pip install -e .` nie jest potrzebne — komendy używają `-m src.minidungeons...`.
+
 Losowy agent jako punkt odniesienia:
 
 ```powershell

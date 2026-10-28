@@ -1,0 +1,27 @@
+# Silnik, MCTS i GP dzialaja na bibliotece standardowej. Ponizsze to reszta:
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt
+# Torch pod RTX 50xx (CUDA 12.8) instaluj PRZED tym plikiem:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+
+# raport (scripts/wyniki.py)
+matplotlib>=3.9
+
+# frontend (extras gui)
+pygame-ce>=2.5,<3
+
+# PPO (extras rl)
+gymnasium>=1.0,<2
+numpy>=2
+torch>=2.7
+stable-baselines3>=2.4
+sb3-contrib>=2.4
+tensorboard
+
+# port C++ (native/setup.py; wymaga tez kompilatora C++17)
+pybind11>=2.13
+setuptools>=77
+
+# testy i lint
+pytest>=8,<10
+ruff>=0.14,<1
