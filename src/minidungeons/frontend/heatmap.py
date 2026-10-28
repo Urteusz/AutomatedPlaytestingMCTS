@@ -1,6 +1,6 @@
-"""Heatmapa odwiedzin bohatera na planszy MiniDungeons 2.
+"""Heatmapa odwiedzin bohatera: dane, skale i kolory (rysuje `frontend/app.py`).
 
-Plansze rysuje `game_loop`; warstwa cieplna to srednia liczba wizyt na kafel na partie.
+Warstwa cieplna to srednia liczba wizyt na kafel na partie.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from minidungeons.domain import MiniDungeon
 from minidungeons.domain.engine import WALL, Coord
 from minidungeons.domain.personas import PERSONA_NAMES
 from minidungeons.frontend import game_loop as board
-from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR, RESULTS_DIR
 from minidungeons.infrastructure.traces import (
     average_visits,
     load_traces,
@@ -26,10 +25,6 @@ from minidungeons.infrastructure.traces import (
     paths_by_persona,
     trace_path_for,
 )
-
-HUD_HEIGHT = 210
-MIN_WINDOW_WIDTH = 720
-FPS = 30
 
 ALL_PERSONAS = "*"
 PERSONA_CHOICES = (ALL_PERSONAS, *PERSONA_NAMES)
@@ -55,12 +50,6 @@ STAT_COLUMNS = (
     ("health_left", "HP", "number"),
     ("turns", "tury", "number"),
 )
-STAT_NAME_WIDTH = 150
-STAT_COLUMN_WIDTH = 74
-STAT_LINE_HEIGHT = 16
-
-HINT = ("1-9, 0, - : mapa,  strzalki <- -> : persona,  "
-        "kursor nad kaflem: liczba wizyt,  Esc - koniec")
 
 HEAT_STOPS = (
     (0.000, (250, 214, 210)),
@@ -71,10 +60,6 @@ HEAT_STOPS = (
     (0.833, (137, 43, 42)),
     (1.000, (98, 27, 26)),
 )
-
-COLOR_LEGEND_FRAME = (96, 96, 104)
-COLOR_HOVER = (255, 255, 255)
-COLOR_ACCENT = (255, 214, 0)
 
 # po indeksie mapy w zbiorze, wiec dzialaja tez dla sladow z mniejsza liczba map
 _ROW_KEYS = (
@@ -165,12 +150,6 @@ def load_outcomes(results_path: Path) -> dict[tuple[str, str, int], bool]:
     }
 
 
-def discover_results() -> list[Path]:
-    """CSV z policzonymi wynikami, ktore maja obok siebie slady partii."""
-
-    return [path for path in sorted(RESULTS_DIR.glob("*.csv")) if trace_path_for(path).exists()]
-
-
 def selected_paths(
     dataset: Dataset, map_name: str, persona: str
 ) -> tuple[dict[Coord, float], int]:
@@ -193,7 +172,6 @@ def win_rate(dataset: Dataset, map_name: str, persona: str) -> float | None:
 
     wins, games = dataset.wins.get((map_name, persona), (0, 0))
     return wins / games if games else None
-
 
 
 def heat_color(fraction: float) -> tuple[int, int, int]:
@@ -224,19 +202,6 @@ def normalized(value: float, peak: float, scale: str) -> float:
     return value / peak
 
 
-def heat_render(screen, heat: dict[Coord, float], peak: float, scale: str) -> None:
-    for cell, value in heat.items():
-        pygame.draw.rect(
-            screen, heat_color(normalized(value, peak, scale)), board.cell_rect(cell)
-        )
-
-
-def hud_top(env: MiniDungeon) -> int:
-    """Pierwszy piksel HUD pod plansza."""
-
-    return board.block_max_size * env.height + 6
-
-
 def hovered_cell(position, env: MiniDungeon) -> Coord | None:
     """Kafel pod kursorem, tylko podloga. Sciana nie ma wizyt."""
 
@@ -244,27 +209,6 @@ def hovered_cell(position, env: MiniDungeon) -> Coord | None:
     if cell is None or env.terrain[cell[0]][cell[1]] == WALL:
         return None
     return cell
-
-
-def hover_render(screen, cell: Coord | None) -> None:
-    if cell is not None:
-        pygame.draw.rect(screen, COLOR_HOVER, board.cell_rect(cell), 2)
-
-
-def legend_render(screen, peak: float, scale: str, top: int) -> None:
-    bar = pygame.Rect(10, top, 260, 12)
-    for offset in range(bar.width):
-        fraction = offset / max(bar.width - 1, 1)
-        column = pygame.Rect(bar.left + offset, bar.top, 1, bar.height)
-        pygame.draw.rect(screen, heat_color(fraction), column)
-    pygame.draw.rect(screen, COLOR_LEGEND_FRAME, bar, 1)
-    screen.blit(board.font(19).render("0", True, board.COLOR_TEXT_DIM), (bar.left, bar.bottom + 2))
-    peak_text = board.font(19).render(f"{peak:.1f} wizyt/partie", True, board.COLOR_TEXT_DIM)
-    screen.blit(peak_text, peak_text.get_rect(topright=(bar.right, bar.bottom + 2)))
-    screen.blit(
-        board.font(19).render(f"skala {scale}", True, board.COLOR_TEXT_DIM),
-        (bar.right + 14, bar.top - 2),
-    )
 
 
 def stat_text(dataset: Dataset, map_name: str, persona: str) -> list[str]:
@@ -281,71 +225,6 @@ def stat_text(dataset: Dataset, map_name: str, persona: str) -> list[str]:
         else:
             cells.append(f"{stats[column]:.1f}")
     return cells
-
-
-def stats_render(screen, dataset: Dataset, map_name: str, view: View, top: int) -> None:
-    """Metryki wszystkich person i srednia. Wiersz pokazywanej heatmapy na zolto."""
-
-    headers = ["win", *(header for _, header, _ in STAT_COLUMNS)]
-    for index, header in enumerate(headers):
-        text = board.font(18).render(header, True, board.COLOR_TEXT_DIM)
-        screen.blit(text, text.get_rect(
-            topright=(10 + STAT_NAME_WIDTH + (index + 1) * STAT_COLUMN_WIDTH, top)
-        ))
-    for row, persona in enumerate(PERSONA_ROWS):
-        line = top + STAT_LINE_HEIGHT + row * STAT_LINE_HEIGHT
-        shown = persona == view.persona
-        color = COLOR_ACCENT if shown else board.COLOR_TEXT
-        label = PERSONA_ROW_LABEL[persona] + (" <" if shown else "")
-        screen.blit(board.font(18).render(label, True, color), (10, line))
-        for index, cell in enumerate(stat_text(dataset, map_name, persona)):
-            text = board.font(18).render(cell, True, color)
-            screen.blit(text, text.get_rect(
-                topright=(10 + STAT_NAME_WIDTH + (index + 1) * STAT_COLUMN_WIDTH, line)
-            ))
-
-
-def hud_render(
-    screen,
-    dataset: Dataset,
-    env: MiniDungeon,
-    view: View,
-    heat: dict[Coord, float],
-    games: int,
-    hovered: Coord | None,
-) -> None:
-    top = hud_top(env)
-    peak = max(heat.values(), default=0.0)
-
-    screen.blit(
-        board.font(22).render(
-            f"{view.map_name} ({env.height}x{env.width})   |   {dataset.label}   |   "
-            f"heatmapa: {PERSONA_LABEL[view.persona]}",
-            True, board.COLOR_TEXT,
-        ),
-        (10, top),
-    )
-    info = f"partie: {games}   kafli odwiedzonych: {len(heat)}   maks: {peak:.2f} wizyt/partie"
-    if hovered is not None:
-        value = heat.get(hovered, 0.0)
-        info += f"   kafel {hovered}: {value:.2f}" + ("" if value else " (nieodwiedzony)")
-    screen.blit(board.font(19).render(info, True, board.COLOR_TEXT), (10, top + 24))
-
-    legend_render(screen, peak, view.scale, top + 48)
-    stats_render(screen, dataset, view.map_name, view, top + 82)
-    screen.blit(
-        board.font(18).render(HINT, True, board.COLOR_TEXT_DIM),
-        (10, top + 82 + (len(PERSONA_ROWS) + 1) * STAT_LINE_HEIGHT + 6),
-    )
-
-
-def empty_render(screen, width: int, height: int) -> None:
-    overlay = pygame.Surface((width, height), pygame.SRCALPHA)
-    overlay.fill((12, 12, 16, 200))
-    screen.blit(overlay, (0, 0))
-    text = board.font(34).render("brak partii dla tej mapy", True, (226, 180, 72))
-    screen.blit(text, text.get_rect(center=(width // 2, height // 2)))
-
 
 
 @dataclass
@@ -371,7 +250,7 @@ class View:
         return False
 
     def cycle_persona(self, step: int) -> None:
-        """Nastepna/poprzednia persona w kolejnosci PERSONA_ROWS, zgodnej z wierszami HUD."""
+        """Nastepna/poprzednia persona w kolejnosci PERSONA_ROWS, zgodnej z wierszami tabeli."""
 
         try:
             index = PERSONA_ROWS.index(self.persona)
@@ -381,96 +260,15 @@ class View:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Punkt wejscia minidungeons-heatmap. Bez argumentow bierze pierwszy CSV
-    z data/results, ktory ma obok slady partii."""
+    """Punkt wejscia minidungeons-heatmap: okno w trybie heatmapy."""
 
     args = build_parser().parse_args(argv)
-    if args.results is not None:
-        results_path = args.results
-    else:
-        found = discover_results()
-        if not found:
-            raise SystemExit(
-                f"Nie znalazlem w {RESULTS_DIR} zadnego CSV ze sladami obok "
-                "(*_paths.jsonl). Podaj plik przez --results."
-            )
-        results_path = found[0]
-        for other in found[1:]:
-            print(f"pomijam {other.name} - podaj go przez --results, jesli chcesz ten zbior")
     if args.tile_size:
         board.set_block_size(args.tile_size)
+    from minidungeons.frontend.app import run_app
 
-    dataset = load_dataset(Path(results_path))
-    view = View(dataset, persona=args.persona or ALL_PERSONAS, scale=args.scale)
-    if args.map:
-        names = dataset.map_names()
-        if args.map not in names:
-            raise SystemExit(f"Mapy {args.map} nie ma w sladach; dostepne: {', '.join(names)}")
-        view.map_index = names.index(args.map)
-
-    print(f"{dataset.label}: {len(dataset.records)} sladow, {len(dataset.map_names())} map")
-
-    pygame.init()
-    try:
-        run(view, fps=args.fps)
-    finally:
-        pygame.quit()
-
-
-def run(view: View, *, fps: int = FPS) -> None:
-    clock = pygame.time.Clock()
-    screen = None
-    size = (0, 0)
-    environments: dict[str, MiniDungeon] = {}
-    running = True
-
-    while running:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN:
-                if event.key in {pygame.K_ESCAPE, pygame.K_q}:
-                    running = False
-                elif event.key in MAP_KEYS:
-                    view.select_map(MAP_KEYS[event.key])
-                elif event.key in {pygame.K_RIGHT, pygame.K_TAB}:
-                    view.cycle_persona(1)
-                elif event.key == pygame.K_LEFT:
-                    view.cycle_persona(-1)
-
-        map_name = view.map_name
-        if map_name not in environments:
-            environments[map_name] = MiniDungeon(MD2_BENCHMARK_DIR / f"{map_name}.txt")
-        env = environments[map_name]
-
-        # map05 ma inne wymiary niz reszta
-        wanted = (
-            max(board.block_max_size * env.width, MIN_WINDOW_WIDTH),
-            board.block_max_size * env.height + HUD_HEIGHT,
-        )
-        if screen is None or wanted != size:
-            screen, size = pygame.display.set_mode(wanted), wanted
-        pygame.display.set_caption(
-            f"MiniDungeons 2 - heatmapa {view.dataset.label} - {map_name}"
-        )
-
-        heat, games = selected_paths(view.dataset, map_name, view.persona)
-        peak = max(heat.values(), default=0.0)
-        hovered = hovered_cell(pygame.mouse.get_pos(), env)
-
-        screen.fill(board.COLOR_OUTLINE)
-        board.background_render(screen, env)
-        heat_render(screen, heat, peak, view.scale)
-        board.object_layer_render(screen, env)
-        board.npc_layer_render(screen, env)
-        board.player_render(screen, env)  # start bohatera
-        hover_render(screen, hovered)
-        if not heat:
-            empty_render(screen, size[0], board.block_max_size * env.height)
-        hud_render(screen, view.dataset, env, view, heat, games, hovered)
-
-        pygame.display.flip()
-        clock.tick(fps)
+    run_app("heat", results=[args.results] if args.results else None, map_name=args.map,
+            persona=args.persona, scale=args.scale, fps=args.fps)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -480,15 +278,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--results", type=Path, default=None,
         help="CSV z wynikami; slady brane z pliku *_paths.jsonl obok. "
-             "Bez tej opcji brany jest pierwszy taki CSV z data/results",
+             "Bez tej opcji UCB1, GP i PPO z data/results",
     )
     parser.add_argument("--map", default=None, help="mapa na start, np. map04")
     parser.add_argument("--persona", default=None, choices=PERSONA_CHOICES,
-                        help=f"persona pokazywana na heatmapie; {ALL_PERSONAS} to srednia "
-                             "po wszystkich (domyslnie). Tabela metryk zawsze pokazuje wszystkie")
-    parser.add_argument("--scale", default=SCALES[0], choices=SCALES)
+                        help=f"persona na heatmapie; {ALL_PERSONAS} to srednia po wszystkich")
+    parser.add_argument("--scale", default="log", choices=SCALES)
     parser.add_argument("--tile-size", type=int, default=None, help="rozmiar kafla w px")
-    parser.add_argument("--fps", type=int, default=FPS)
+    parser.add_argument("--fps", type=int, default=30)
     return parser
 
 

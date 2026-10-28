@@ -45,6 +45,7 @@ def evaluate_persona(job: Job) -> tuple[list[dict], list[dict]]:
     model = MaskablePPO.load(model_dir / "model", device="cpu")
     options = env_options(model_dir)
     options.pop("win_bonus", None)  # zmienia tylko nagrode, nie gre
+    options.pop("bonus", None)
     if shield is not None:
         options["shield"] = shield
     env = MiniDungeonsEnv(persona, ALL_MAPS, **options)

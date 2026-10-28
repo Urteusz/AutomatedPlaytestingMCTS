@@ -7,6 +7,9 @@ kara za smierc z `personas.json`. Suma nagrod w epizodzie jest wiec rowna
 `win_bonus` (domyslnie 0) dodaje nagrode za wejscie na wyjscie: utility z ciaglym
 PE prawie nie odroznia stania obok wyjscia od wygranej, a MCTS wygrywa tylko
 dlatego, ze protokol konczy gre na pierwszym wezle z wyjsciem.
+`bonus="persona"` mnozy `win_bonus` przez metryke persony w chwili wyjscia (MS, TO, IC;
+Runner bez zmian): wyjscie z pustymi rekami prawie nic nie daje, wyjscie po zebraniu
+wszystkiego - pelny bonus. Persona ma chciec i wyjsc, i zbierac.
 `augment` losuje przy `reset()` symetrie mapy treningowej (odbicia i transpozycje,
 8 ukladow), bez siegania do map testowych.
 `generated` to udzial map z `rl/mapgen.py` (nazwa `genN`, N = ziarno) w losowaniu przy
@@ -22,6 +25,10 @@ ruszaja, jest nowym stanem i jest dozwolony - ale najwyzej `max_wait` razy z rze
 `shield` (0 = wylaczona) zaslania akcje, po ktorych bohater ginie w kazdej
 kontynuacji krotszej niz `shield` ruchow - przeszukanie modelem gry jak w MCTS,
 tylko plytkie. Gdy zginac trzeba w kazdym wariancie, zostaja wszystkie akcje.
+`compass` dodaje kanaly `COMPASS`: odleglosc BFS (po terenie) do najblizszego potwora
+do zabicia, skarbu i mikstury, w skali jak PE (1 na obiekcie, 0 najdalej albo brak
+obiektu). Kanal `proximity` jest takim kompasem do wyjscia; te robia to samo dla
+celow person.
 
 Obserwacja to wycinek `EGO`x`EGO` wysrodkowany na bohaterze, uint8. Z kazdego pola
 widac cala mape (do 20x20), a "pole na polnoc od bohatera" jest zawsze w tym samym
@@ -37,6 +44,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -64,6 +72,9 @@ OBJECT_CHANNELS = ("exit", "treasure", "potion", "portal", "trap")
 # poza mapa = sciana; bohater zawsze w srodku, wiec bez kanalu
 CHANNELS = ("wall", *OBJECT_CHANNELS, *NPC_CHANNELS, "minitaur_stun",
             "javelin", "proximity", "hero_hp", "javelin_held")
+COMPASS = ("to_monster", "to_treasure", "to_potion")
+PERSONA_METRIC = {"monster_killer": "monster_ratio", "treasure_collector": "treasure_ratio",
+                  "completionist": "interactive_ratio"}
 
 
 class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
@@ -80,9 +91,11 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         pe_portals: str = "on",
         ic_mode: str = "mean3",
         win_bonus: float = 0.0,
+        bonus: str = "flat",
         augment: bool = False,
         max_wait: int | None = None,
         shield: int = 0,
+        compass: bool = False,
         generated: float = 0.0,
         render_mode: str | None = None,
     ) -> None:
@@ -92,6 +105,8 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
             raise ValueError(f"pe_portals musi byc 'on' albo 'off', jest {pe_portals!r}")
         if ic_mode not in ("mean3", "combined"):
             raise ValueError(f"ic_mode musi byc 'mean3' albo 'combined', jest {ic_mode!r}")
+        if bonus not in ("flat", "persona"):
+            raise ValueError(f"bonus musi byc 'flat' albo 'persona', jest {bonus!r}")
         if shield < 0:
             raise ValueError("shield musi byc nieujemne")
         if max_steps < 1:
@@ -102,13 +117,16 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         self.pe_portals = pe_portals
         self.ic_mode = ic_mode
         self.win_bonus = win_bonus
+        self.bonus = bonus
         self.augment = augment
         self.max_wait = max_wait
         self.shield = shield
+        self.compass = compass
         self.generated = generated
         self.render_mode = render_mode
-        self.channel = {name: index for index, name in enumerate(CHANNELS)}
-        self.observation_space = gym.spaces.Box(0, TOP, shape=(len(CHANNELS), EGO, EGO),
+        self.channels = CHANNELS + (COMPASS if compass else ())
+        self.channel = {name: index for index, name in enumerate(self.channels)}
+        self.observation_space = gym.spaces.Box(0, TOP, shape=(len(self.channels), EGO, EGO),
                                                 dtype=np.uint8)
         self.action_count = MOVE_ACTIONS + EGO * EGO
         self.action_space = gym.spaces.Discrete(self.action_count)
@@ -163,7 +181,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         self._utility = utility
         terminated = environment.done
         if environment.metrics.reached_exit:
-            reward += self.win_bonus
+            reward += self.win_bonus * self._bonus_share()
         truncated = not terminated and environment.metrics.turns_taken >= self.max_steps
         return self._observation(), float(reward), terminated, truncated, self._info()
 
@@ -258,8 +276,8 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
                 return Action.throw(npc.npc_id)
         raise ValueError(f"Rzut w pole {target} bez NPC")
 
-    def utility(self) -> float:
-        """Utility persony w konwencji MCTS (PE BFS wedlug `pe_portals`, IC wedlug `ic_mode`)."""
+    def metrics(self) -> dict[str, Any]:
+        """Metryki w konwencji MCTS (PE BFS wedlug `pe_portals`, IC wedlug `ic_mode`)."""
 
         environment = self._require_env()
         _, _, static = self._level(self.map_name or "")
@@ -270,7 +288,17 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
                 float(metrics["monster_ratio"]) + float(metrics["potion_ratio"])
                 + float(metrics["treasure_ratio"])
             ) / 3.0
-        return utility_from_metrics(self.persona, metrics)
+        return metrics
+
+    def utility(self) -> float:
+        """Utility persony w konwencji MCTS."""
+
+        return utility_from_metrics(self.persona, self.metrics())
+
+    def _bonus_share(self) -> float:
+        if self.bonus == "flat" or self.persona not in PERSONA_METRIC:
+            return 1.0
+        return float(self.metrics()[PERSONA_METRIC[self.persona]])
 
     @staticmethod
     def _proximity(position: tuple[int, int], static: dict) -> float:
@@ -294,7 +322,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
                 raise ValueError(f"{name}: {height}x{width} wieksza niz {RADIUS + 1} pol")
             distances = exit_distances(environment, self.pe_portals)
             static = {"distances": distances, "span": max(distances.values(), default=0)}
-            base = np.zeros((len(CHANNELS), height + 2 * RADIUS, width + 2 * RADIUS),
+            base = np.zeros((len(self.channels), height + 2 * RADIUS, width + 2 * RADIUS),
                             dtype=np.uint8)
             base[self.channel["wall"]] = TOP
             for row in range(height):
@@ -334,6 +362,21 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
                     put("minitaur_stun", npc.position, min(npc.stunned_actions / 3.0, 1.0))
         if environment.javelin_position is not None:
             put("javelin", environment.javelin_position)
+        if self.compass:
+            targets = {
+                "to_monster": [npc.position for npc in environment.npcs.values()
+                               if npc.kind != "minitaur"],
+                "to_treasure": [cell for cell, kind in environment.objects.items()
+                                if kind == "treasure"],
+                "to_potion": [cell for cell, kind in environment.objects.items()
+                              if kind == "potion"],
+            }
+            # pole (r, c) mapy lezy w wycinku na (r - top, c - left)
+            window = (slice(-top, -top + environment.height),
+                      slice(-left, -left + environment.width))
+            for name, cells in targets.items():
+                if cells:
+                    observation[(channel[name], *window)] = _distance_field(environment, cells)
         observation[channel["hero_hp"]] = environment.hero_hp / environment.PLAYER_MAX_HP * scale
         observation[channel["javelin_held"]] = scale if environment.javelin_held else 0
         return observation
@@ -357,6 +400,26 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         if self.env is None:
             raise RuntimeError("Wywolaj reset() przed uzyciem srodowiska")
         return self.env
+
+
+def _distance_field(environment: MiniDungeon, sources: list[tuple[int, int]]) -> np.ndarray:
+    """BFS po terenie od najblizszego zrodla, w skali jak PE: TOP na zrodle, 0 najdalej."""
+
+    height, width = environment.height, environment.width
+    distance = np.full((height, width), -1, dtype=np.int32)
+    queue = deque(sources)
+    for row, column in sources:
+        distance[row, column] = 0
+    while queue:
+        row, column = queue.popleft()
+        for d_row, d_column in DIRECTION_DELTA.values():
+            r, c = row + d_row, column + d_column
+            if (0 <= r < height and 0 <= c < width and distance[r, c] < 0
+                    and environment.terrain[r][c] != WALL):
+                distance[r, c] = distance[row, column] + 1
+                queue.append((r, c))
+    span = max(int(distance.max()), 1)
+    return np.where(distance >= 0, np.round((1 - distance / span) * TOP), 0).astype(np.uint8)
 
 
 def _survives(environment: MiniDungeon, depth: int) -> bool:

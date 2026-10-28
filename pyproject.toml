@@ -34,6 +34,9 @@ minidungeons-heatmap = "minidungeons.frontend.heatmap:main"
 where = ["src"]
 include = ["minidungeons*"]
 
+[tool.setuptools.package-data]
+"minidungeons.frontend" = ["teksty.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

@@ -1,20 +1,14 @@
-"""Wybor zwycieskiego uruchomienia z re-ewolucji `gp_runs_bfs_fix.json`, dwie reguly naraz.
+"""Wybor zwycieskiego uruchomienia z ewolucji `gp_runs_bfs_fix.json` regula fitness.
 
-Obie reguly licza sie z tego samego pomiaru: 6 map treningowych x 20 seedow
-x 100 tys. iteracji, konwencje ramienia oceniajacego (upe=normalized,
-pe=normalized, ic=mean3, fallback=visits, pe_portals=off). Zadnego podgladu
-zbioru oceniajacego.
+Pomiar: 6 map treningowych x 20 seedow x 100 tys. iteracji, konwencje ramienia
+oceniajacego (upe=normalized, pe=normalized, ic=mean3, fallback=visits,
+pe_portals=off). Zadnego podgladu zbioru oceniajacego. Regula: najwyzsza srednia
+utility persony (ta sama funkcja, ktora optymalizuje GP); tabela ma tez `core20`
+(glowna metryka persony, regula sekcji VI-A artykulu) do analizy wrazliwosci.
 
-- `core`    - regula artykulu (sekcja VI-A): glowna metryka persony;
-- `fitness` - srednia utility persony (ta sama funkcja, ktora optymalizuje GP).
+Zapisuje `data/rules/evolved_policies.json` i tabele `data/results/select_bfs_fix.csv`.
 
-Zapisuje `data/rules/evolved_policies_bfs_fix_core.json` i `..._fitness.json`
-oraz pelna tabele do `data/results/select_bfs_fix.csv`, zeby
-wynik nie przepadl jak przy `estimator.py`.
-
-    .venv/Scripts/python.exe scripts/select_runs.py [--pe-portals on]
-
-Przy `--pe-portals on` czyta `gp_runs_bfs_on.json` i pisze pliki z sufiksem `_on`.
+    .venv/Scripts/python.exe scripts/select_runs.py
 """
 
 from __future__ import annotations
@@ -35,40 +29,36 @@ import mdnative  # noqa: E402
 TRAIN = ("map01", "map02", "map03", "map04", "map07", "map10")
 KW = dict(pe_mode="normalized", utility_pe="normalized", ic_mode="mean3", fallback="visits")
 PERSONAS = ("runner", "monster_killer", "treasure_collector", "completionist")
-VARIANTS = {
-    "off": ("gp_runs_bfs_fix.json", "select_bfs_fix.csv", "evolved_policies_bfs_fix_{rule}.json"),
-    "on": ("gp_runs_bfs_on.json", "select_bfs_on.csv", "evolved_policies_bfs_on_{rule}.json"),
-}
+RUNS_PATH = ROOT / "data" / "results" / "gp_runs_bfs_fix.json"
+TABLE_PATH = ROOT / "data" / "results" / "select_bfs_fix.csv"
+POLICIES_PATH = ROOT / "data" / "rules" / "evolved_policies.json"
+PE_PORTALS = "off"
 
 
-def task(job: tuple[str, int, str, str, int, str, int]) -> tuple[str, int, float, float]:
-    persona, run, formula, map_name, seed, pe_portals, budget = job
+def task(job: tuple[str, int, str, str, int, int]) -> tuple[str, int, float, float]:
+    persona, run, formula, map_name, seed, budget = job
     path = str(ROOT / "data" / "maps" / "md2" / "benchmark" / f"{map_name}.txt")
     r = mdnative.evaluate_playthrough(formula, persona, path, seed, budget,
-                                      pe_portals=pe_portals, **KW)
+                                      pe_portals=PE_PORTALS, **KW)
     return persona, run, r["core"], r["utility"]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--pe-portals", choices=("off", "on"), default="off")
     parser.add_argument("--seeds", type=int, default=20)
     parser.add_argument("--budget", type=int, default=100_000)
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()
-    pe_portals, SEEDS, BUDGET = args.pe_portals, args.seeds, args.budget
-    runs_name, table_name, policies_name = VARIANTS[pe_portals]
-    RUNS_PATH = ROOT / "data" / "results" / runs_name
-    TABLE_PATH = ROOT / "data" / "results" / table_name
+    SEEDS, BUDGET = args.seeds, args.budget
     document = json.loads(RUNS_PATH.read_text(encoding="utf-8"))
     config = document["config"]
     for key, value in (("utility_pe", "normalized"), ("pe_mode", "normalized"),
-                       ("ic_mode", "mean3"), ("fallback", "visits"), ("pe_portals", pe_portals)):
+                       ("ic_mode", "mean3"), ("fallback", "visits"), ("pe_portals", PE_PORTALS)):
         if config.get(key) != value:
             sys.exit(f"{RUNS_PATH.name}: config {key}={config.get(key)!r}, oczekiwano {value!r}")
     runs = document["runs"]
     by_key = {(r["persona"], r["run"]): r for r in runs}
-    jobs = [(r["persona"], r["run"], r["formula"], m, s, pe_portals, BUDGET)
+    jobs = [(r["persona"], r["run"], r["formula"], m, s, BUDGET)
             for r in runs for m in TRAIN for s in range(SEEDS)]
     print(f"{len(jobs)} partii ({len(runs)} uruchomien x {len(TRAIN)} map x {SEEDS} seedow, "
           f"budzet {BUDGET})", flush=True)
@@ -98,28 +88,20 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
 
-    for rule in ("core", "fitness"):
-        chosen = {}
-        for persona in PERSONAS:
-            candidates = [row for row in rows if row["persona"] == persona]
-            # remis w core rozstrzyga fitness, jak `best_per_persona`
-            key = ((lambda row: (row["core20"], row["fitness20"])) if rule == "core"
-                   else (lambda row: row["fitness20"]))
-            chosen[persona] = max(candidates, key=key)
-        payload = {
-            "schema_version": 1,
-            "source": (f"Re-ewolucja GP ({runs_name}, 10 uruchomien, pe_portals={pe_portals}); "
-                       f"wybor po {rule} na 6 mapach treningowych, {SEEDS} seedow, "
-                       f"budzet {BUDGET} iteracji"),
-            "pe_mode": "normalized",
-            "policies": {p: chosen[p]["formula"] for p in PERSONAS},
-            "notes": {p: (f"run {chosen[p]['run']} z 10, core20={chosen[p]['core20']:.4f}, "
-                          f"fitness20={chosen[p]['fitness20']:.4f}") for p in PERSONAS},
-        }
-        out = ROOT / "data" / "rules" / policies_name.format(rule=rule)
-        out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"{rule:8s} -> {out.name}: " + ", ".join(f"{p}=run {chosen[p]['run']}"
-                                                      for p in PERSONAS))
+    chosen = {persona: max((row for row in rows if row["persona"] == persona),
+                           key=lambda row: row["fitness20"]) for persona in PERSONAS}
+    payload = {
+        "schema_version": 1,
+        "source": (f"Re-ewolucja GP ({RUNS_PATH.name}, 10 uruchomien, pe_portals={PE_PORTALS}); "
+                   f"wybor po fitness na 6 mapach treningowych, {SEEDS} seedow, "
+                   f"budzet {BUDGET} iteracji"),
+        "pe_mode": "normalized",
+        "policies": {p: chosen[p]["formula"] for p in PERSONAS},
+        "notes": {p: (f"run {chosen[p]['run']} z 10, core20={chosen[p]['core20']:.4f}, "
+                      f"fitness20={chosen[p]['fitness20']:.4f}") for p in PERSONAS},
+    }
+    POLICIES_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"{POLICIES_PATH.name}: " + ", ".join(f"{p}=run {chosen[p]['run']}" for p in PERSONAS))
 
 
 if __name__ == "__main__":

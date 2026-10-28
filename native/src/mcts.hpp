@@ -111,8 +111,6 @@ inline void terminal_values(const State& state, const Conventions& conventions, 
     out[T_HL] /= static_cast<double>(state.level->rules.hero_max_hp);
 }
 
-// --- drzewo -----------------------------------------------------------------
-
 struct Node {
     State env;
     int parent = -1;

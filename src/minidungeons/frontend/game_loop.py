@@ -1,107 +1,155 @@
-"""Reczna rozgrywka w MiniDungeons 2 na PyGame.
+"""Plansza MiniDungeons 2 w PyGame: paleta, kafle, opisy zdarzen i tryb recznej gry.
 
 Warstwy rysujemy wprost ze stanu silnika, nie z render(), bo siatka tekstowa
-gubi nakladajace sie postacie i HP. Akcje biore z legal_actions()."""
+gubi nakladajace sie postacie i HP. Akcje biore z legal_actions(). Okno z trzema
+trybami (gra, odtwarzacz, heatmapa) sklada `frontend/app.py`; teksty interfejsu
+sa w `teksty.json`, bo kod zostaje bez polskich znakow."""
+
+from __future__ import annotations
 
 import argparse
-from collections import deque
+import json
+import os
+from itertools import pairwise
 from pathlib import Path
 
 import pygame
 
 from minidungeons.domain import Action, MiniDungeon
-from minidungeons.domain.engine import (
-    NPC,
-    SYMBOL_BY_NPC_KIND,
-    SYMBOL_BY_OBJECT,
-    WALL,
-    Coord,
-)
+from minidungeons.domain.engine import NPC, WALL, Coord
 from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR
 
-block_size = 40
-block_gap = 1
+T = json.loads(Path(__file__).with_name("teksty.json").read_text(encoding="utf-8"))
+
+block_size = 36
+block_gap = 0
 block_max_size = block_size + block_gap
+LABEL = 16  # pasek z numerami kolumn i wierszy
+origin = (LABEL, LABEL)
 
 DEFAULT_MAP = MD2_BENCHMARK_DIR / "map02.txt"
-
-HUD_HEIGHT = 94
-MIN_WINDOW_WIDTH = 640
-LOG_LINES = 2
 FPS = 60
 
-# wejscie i wyjscie rysujemy sama litera, wiec nie maja tu koloru klocka
-color_scheme = {
-    "#": (0, 0, 0),
-    "@": (63, 72, 204),
-    "b": (34, 177, 76),
-    "p": (255, 60, 89),
-    "M": (128, 64, 0),
-    "P": (15, 249, 250),
-    "^": (74, 74, 74),
-    "g": (153, 190, 37),
-    "w": (91, 22, 33),
-    "r": (232, 175, 41),
-    "o": (110, 130, 42),
-    "j": (115, 41, 23),
+# grafit wokol planszy, zeby jasna plansza byla jedynym punktem skupienia;
+# jeden akcent (bursztyn) wylacznie dla celu rzutu
+BG = (21, 23, 26)
+PANEL = (27, 30, 34)
+CARD = (23, 25, 29)
+LINE = (42, 46, 52)
+CONTROL = (51, 56, 63)
+KEY_BG = (34, 38, 43)
+KEY_EDGE = (58, 63, 70)
+TEXT = (232, 230, 225)
+TEXT_SOFT = (201, 199, 194)
+MUTED = (154, 157, 163)
+FAINT = (139, 143, 150)
+SELECTED_HINT = (74, 77, 82)
+FLOOR = (230, 227, 220)
+WALL_COLOR = (43, 47, 54)
+ACCENT = (240, 162, 59)
+HP_LOSS = (229, 103, 94)
+HP_GAIN = (79, 180, 119)
+HERO = (37, 99, 235)
+MONSTER = {
+    "goblin": ("G", (78, 122, 34)), "wizard": ("W", (123, 63, 160)),
+    "blob": ("B", (180, 80, 31)), "ogre": ("O", (107, 74, 43)),
+    "minitaur": ("M", (28, 29, 33)),
 }
-COLOR_FLOOR = (200, 200, 200)
-COLOR_TARGET = (255, 214, 0)
-COLOR_OUTLINE = (18, 18, 20)
-COLOR_GLYPH = (255, 255, 255)  # litery i liczby postaci oraz obiektow
-COLOR_GATE_GLYPH = (57, 57, 57)  # E i X - same litery, bez klocka pod spodem
-COLOR_TEXT = (236, 236, 236)
-COLOR_TEXT_DIM = (152, 152, 160)
-COLOR_PORTAL_LINK = (40, 96, 100)
+TREASURE, TREASURE_LID, TREASURE_INK = (211, 155, 33), (226, 176, 58), (90, 62, 8)
+POTION, POTION_INK = (214, 69, 107), (92, 16, 34)
+PORTAL, PORTAL_INK = (14, 143, 163), (11, 95, 108)
+TRAP = (106, 111, 120)
+EXIT = (31, 122, 74)
+JAVELIN, IRON = (122, 74, 34), (59, 63, 70)
 
 MOVE_KEYS = {
-    pygame.K_w: "N",
-    pygame.K_s: "S",
-    pygame.K_a: "W",
-    pygame.K_d: "E",
+    pygame.K_w: "N", pygame.K_UP: "N", pygame.K_s: "S", pygame.K_DOWN: "S",
+    pygame.K_a: "W", pygame.K_LEFT: "W", pygame.K_d: "E", pygame.K_RIGHT: "E",
 }
+
+# IBM Plex z katalogu fonts/ obok tego pliku, jesli ktos go tam polozy; inaczej
+# systemowy Segoe UI / Consolas (Windows) albo DejaVu (Linux)
+FONT_FILES = {
+    "sans": ("IBMPlexSans-Regular.ttf", "segoeui.ttf", "DejaVuSans.ttf"),
+    "semibold": ("IBMPlexSans-SemiBold.ttf", "seguisb.ttf", "DejaVuSans-Bold.ttf"),
+    "mono": ("IBMPlexMono-Regular.ttf", "consola.ttf", "DejaVuSansMono.ttf"),
+    "monobold": ("IBMPlexMono-SemiBold.ttf", "consolab.ttf", "DejaVuSansMono-Bold.ttf"),
+}
+FONT_DIRS = (
+    Path(__file__).with_name("fonts"),
+    Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+    Path("/usr/share/fonts/truetype/dejavu"),
+)
+_fonts: dict[tuple[int, str], pygame.font.Font] = {}
+
+
+def font(size: int, style: str = "sans") -> pygame.font.Font:
+    """Fonty tworzone raz, nie w kazdej klatce."""
+
+    key = (size, style)
+    if key not in _fonts:
+        path = next((folder / name for name in FONT_FILES[style] for folder in FONT_DIRS
+                     if (folder / name).exists()), None)
+        _fonts[key] = (pygame.font.Font(path, size) if path
+                       else pygame.font.Font(None, round(size * 1.35)))
+    return _fonts[key]
+
+
+def text(surface, string: str, pos, size: int = 13, color=TEXT, style: str = "sans",
+         anchor: str = "topleft") -> pygame.Rect:
+    image = font(size, style).render(string, True, color)
+    rect = image.get_rect(**{anchor: pos})
+    surface.blit(image, rect)
+    return rect
+
 
 def set_block_size(size: int) -> None:
     """Ustawia rozmiar kafla dla calego modulu (opcja --tile-size)."""
+
     global block_size, block_max_size
     block_size = size
     block_max_size = size + block_gap
 
 
+def board_size(env: MiniDungeon) -> tuple[int, int]:
+    """Plansza razem z paskami numerow kolumn i wierszy."""
+
+    return LABEL + env.width * block_max_size, LABEL + env.height * block_max_size
+
+
+def place(left: int, top: int) -> None:
+    """Lewy gorny rog planszy (z numerami) na ekranie."""
+
+    global origin
+    origin = (left + LABEL, top + LABEL)
+
+
 def cell_rect(cell: Coord) -> pygame.Rect:
     row, column = cell
-    return pygame.Rect(column * block_max_size, row * block_max_size, block_size, block_size)
+    return pygame.Rect(origin[0] + column * block_max_size, origin[1] + row * block_max_size,
+                       block_size, block_size)
 
 
-def cell_center(cell: Coord) -> tuple[float, float]:
-    row, column = cell
-    return (
-        column * block_max_size + block_size / 2,
-        row * block_max_size + block_size / 2,
-    )
+def cell_center(cell: Coord) -> tuple[int, int]:
+    return cell_rect(cell).center
 
 
 def cell_at(pos, env: MiniDungeon) -> Coord | None:
     """Piksel okna na (wiersz, kolumna), None poza plansza."""
 
-    column = pos[0] // block_max_size
-    row = pos[1] // block_max_size
-    if 0 <= row < env.height and 0 <= column < env.width:
+    column = (pos[0] - origin[0]) // block_max_size
+    row = (pos[1] - origin[1]) // block_max_size
+    if pos[0] >= origin[0] and pos[1] >= origin[1] and 0 <= row < env.height \
+            and 0 <= column < env.width:
         return row, column
     return None
-
 
 
 def check_npc(pos, env: MiniDungeon) -> NPC | None:
     """NPC pod kursorem. Dwa NPC nigdy nie stoja na jednym kaflu."""
 
     cell = cell_at(pos, env)
-    if cell is None:
-        return None
-    for npc in env.npcs.values():
-        if npc.position == cell:
-            return npc
-    return None
+    return next((npc for npc in env.npcs.values() if npc.position == cell), None)
 
 
 def throw_targets(env: MiniDungeon) -> dict[Coord, Action]:
@@ -116,277 +164,295 @@ def throw_targets(env: MiniDungeon) -> dict[Coord, Action]:
     return targets
 
 
-def describe_event(event: dict) -> str | None:
-    """Opis zdarzenia ze step(). None dla ruchow i postojow NPC."""
+def portal_numbers(env: MiniDungeon) -> dict[Coord, int]:
+    """Numer pary dla kazdego portalu - zamiast linii przez cala mape."""
 
+    numbers: dict[Coord, int] = {}
+    for source, destination in sorted(env.portal_links.items()):
+        if source not in numbers:
+            numbers[source] = numbers[destination] = len(numbers) // 2 + 1
+    return numbers
+
+
+def _who(source: str) -> str:
+    kind = str(source).split(":")[-1]
+    if kind == "wizard_spell":
+        return T["events"]["spell"]
+    if kind == "trap":
+        return T["events"]["trap_hit"]
+    return T["names"].get(kind, kind)
+
+
+def describe_event(event: dict) -> tuple[str, str, tuple[int, int, int] | None] | None:
+    """(opis, zmiana HP, kolor zmiany) dla wpisu dziennika; None dla zdarzen, ktore
+    powiela inne (kolizja przed obrazeniami, czar przed obrazeniami) albo ruchow NPC."""
+
+    events = T["events"]
     kind = event.get("type")
     if kind == "hero_damaged":
-        return f"-{event['amount']} HP ({event['source']})"
+        return events["hero_damaged"].format(who=_who(event["source"])), \
+            f"-{event['amount']} HP", HP_LOSS
     if kind == "potion":
-        return f"mikstura +{event['healed']} HP"
-    if kind == "treasure":
-        return "skarb otwarty"
-    if kind == "trap":
-        who = "bohater" if event.get("actor") == "hero" else f"NPC {event.get('actor_id')}"
-        return f"pulapka: {who}"
+        return events["potion"], f"+{event['healed']} HP", HP_GAIN
+    if kind == "trap" and event.get("actor") != "hero":
+        return events["trap_npc"], "", None
     if kind == "teleport":
-        return "portal" if event.get("actor") == "hero" else f"portal: NPC {event.get('actor_id')}"
-    if kind == "portal_blocked":
-        return "portal zablokowany"
-    if kind == "javelin_throw":
-        return f"rzut oszczepem w NPC {event['target_id']}"
-    if kind == "javelin_pickup":
-        return "oszczep podniesiony"
+        hero = event.get("actor") == "hero"
+        return (events["teleport"] if hero else events["teleport_npc"]), "", None
     if kind == "monster_slain":
-        return f"{event['target_kind']} zabity"
+        return events["monster_slain"].format(who=_who(event["target_kind"])), "", None
     if kind == "minitaur_knockout":
-        return f"Minitaur ogluszony na {event['stunned_actions']}"
-    if kind == "blob_power_lost":
-        return f"blob oslabiony do {event['power']}"
-    if kind == "blob_merge":
-        return f"bloby scalone (moc {event['power']})"
-    if kind == "wizard_spell":
-        return f"czar czarodzieja -{event['damage']} HP"
-    if kind == "collision":
-        return f"kolizja z {event.get('target_kind')}"
-    if kind == "npc_collision":
-        return f"kolizja NPC {event['mover_id']} z {event['occupant_id']}"
-    if kind == "death":
-        return "bohater zginal"
-    if kind == "exit":
-        return "wyjscie osiagniete"
+        return events["minitaur_knockout"].format(n=event["stunned_actions"]), "", None
+    if kind in ("blob_power_lost", "blob_merge"):
+        return events[kind].format(n=event["power"]), "", None
+    if kind in ("treasure", "portal_blocked", "javelin_throw", "javelin_pickup", "death", "exit"):
+        return events[kind], "", None
     return None
 
 
+def blend(color, other, amount: float) -> tuple[int, int, int]:
+    return tuple(round(a + (b - a) * amount) for a, b in zip(color, other, strict=True))
 
-def background_render(screen, env: MiniDungeon):
+
+def dashed_line(surface, color, start, end, width: int = 2, dash: int = 5, gap: int = 4) -> None:
+    (x1, y1), (x2, y2) = start, end
+    length = max(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5, 1)
+    dx, dy = (x2 - x1) / length, (y2 - y1) / length
+    position = 0.0
+    while position < length:
+        stop = min(position + dash, length)
+        pygame.draw.line(surface, color, (x1 + dx * position, y1 + dy * position),
+                         (x1 + dx * stop, y1 + dy * stop), width)
+        position = stop + gap
+
+
+def dashed_rect(surface, color, rect: pygame.Rect, width: int = 2) -> None:
+    corners = (rect.topleft, rect.topright, rect.bottomright, rect.bottomleft, rect.topleft)
+    for start, end in pairwise(corners):
+        dashed_line(surface, color, start, end, width, 4, 3)
+
+
+def _scaled(value: float) -> int:
+    return max(1, round(value * block_size / 36))
+
+
+def draw_treasure(surface, rect: pygame.Rect) -> None:
+    s = _scaled
+    body = pygame.Rect(0, 0, s(18), s(10))
+    body.midtop = (rect.centerx, rect.centery - s(1))
+    lid = pygame.Rect(body.left, body.top - s(6), body.width, s(7))
+    pygame.draw.rect(surface, TREASURE_LID, lid, border_top_left_radius=s(5),
+                     border_top_right_radius=s(5))
+    pygame.draw.rect(surface, TREASURE_INK, lid, 2, border_top_left_radius=s(5),
+                     border_top_right_radius=s(5))
+    pygame.draw.rect(surface, TREASURE, body)
+    pygame.draw.rect(surface, TREASURE_INK, body, 2)
+    pygame.draw.rect(surface, TREASURE_INK, pygame.Rect(rect.centerx - s(2), body.top, s(4), s(5)))
+
+
+def draw_potion(surface, rect: pygame.Rect) -> None:
+    s = _scaled
+    center = (rect.centerx, rect.centery + s(3))
+    neck = pygame.Rect(0, 0, s(6), s(8))
+    neck.midbottom = (rect.centerx, center[1] - s(5))
+    pygame.draw.rect(surface, POTION, neck)
+    pygame.draw.rect(surface, POTION_INK, neck, 2)
+    pygame.draw.circle(surface, POTION, center, s(8))
+    pygame.draw.circle(surface, POTION_INK, center, s(8), 2)
+    pygame.draw.line(surface, POTION_INK, (neck.left - s(2), neck.top),
+                     (neck.right + s(1), neck.top), 2)
+
+
+def draw_portal(surface, rect: pygame.Rect, number: int | None) -> None:
+    s = _scaled
+    pygame.draw.circle(surface, PORTAL, rect.center, s(11), s(3))
+    pygame.draw.circle(surface, PORTAL, rect.center, s(5), 2)
+    if number is not None and block_size >= 20:
+        text(surface, str(number), (rect.right - 2, rect.bottom), 11, PORTAL_INK, "monobold",
+             "bottomright")
+
+
+def draw_trap(surface, rect: pygame.Rect) -> None:
+    s = _scaled
+    base = rect.centery + s(9)
+    for offset, height in ((-s(7), s(12)), (0, s(15)), (s(7), s(12))):
+        x = rect.centerx + offset
+        points = [(x - s(5), base), (x, base - height), (x + s(5), base)]
+        pygame.draw.polygon(surface, TRAP, points)
+        pygame.draw.polygon(surface, WALL_COLOR, points, 1)
+    pygame.draw.line(surface, WALL_COLOR, (rect.centerx - s(13), base),
+                     (rect.centerx + s(13), base), 2)
+
+
+def draw_exit(surface, rect: pygame.Rect) -> None:
+    s = _scaled
+    box = rect.inflate(-s(8), -s(8))
+    pygame.draw.rect(surface, EXIT, box, border_radius=s(4))
+    door = box.inflate(-s(12), -s(8))
+    pygame.draw.lines(surface, (255, 255, 255), False,
+                      [door.bottomleft, door.topleft, door.topright, door.bottomright], 2)
+    cx, cy = box.centerx, box.centery
+    pygame.draw.line(surface, (255, 255, 255), (cx, cy + s(5)), (cx, cy - s(4)), 2)
+    pygame.draw.lines(surface, (255, 255, 255), False,
+                      [(cx - s(4), cy), (cx, cy - s(4)), (cx + s(4), cy)], 2)
+
+
+def draw_entrance(surface, rect: pygame.Rect) -> None:
+    dashed_rect(surface, TRAP, rect.inflate(-_scaled(8), -_scaled(8)))
+    pygame.draw.circle(surface, TRAP, rect.center, _scaled(3))
+
+
+def draw_javelin(surface, rect: pygame.Rect) -> None:
+    s = _scaled
+    tip = (rect.right - s(7), rect.top + s(7))
+    pygame.draw.line(surface, JAVELIN, (rect.left + s(8), rect.bottom - s(8)), tip, s(3))
+    pygame.draw.polygon(surface, IRON, [(tip[0] + s(3), tip[1] - s(3)), (tip[0] - s(5), tip[1]),
+                                        (tip[0], tip[1] + s(5))])
+
+
+def draw_npc(surface, npc: NPC) -> None:
+    s = _scaled
+    glyph, color = MONSTER[npc.kind]
+    rect = cell_rect(npc.position).inflate(-s(8), -s(8))
+    pygame.draw.rect(surface, color, rect, border_radius=s(6))
+    if npc.kind == "minitaur":
+        pygame.draw.rect(surface, TEXT_SOFT, rect, 2, border_radius=s(6))
+    pips = npc.hp if npc.kind == "ogre" else npc.power if npc.kind == "blob" else 1
+    pips = pips or 1
+    letter_y = rect.centery - (s(3) if pips > 1 else 0)
+    if block_size >= 16:
+        text(surface, glyph, (rect.centerx, letter_y), max(10, s(15)), (255, 255, 255),
+             "monobold", "center")
+    if pips > 1:
+        width = pips * s(4) + (pips - 1) * s(2)
+        for index in range(pips):
+            x = rect.centerx - width // 2 + index * s(6) + s(2)
+            pygame.draw.circle(surface, (255, 255, 255), (x, rect.bottom - s(6)), s(2))
+    if npc.stunned_actions > 0:
+        badge = (rect.right, rect.top)
+        pygame.draw.circle(surface, BG, badge, s(8))
+        pygame.draw.circle(surface, (255, 255, 255), badge, s(7))
+        text(surface, str(npc.stunned_actions), badge, max(8, s(10)), BG, "monobold", "center")
+
+
+def draw_hero(surface, env: MiniDungeon) -> None:
+    s = _scaled
+    center = cell_center(env.hero_position)
+    pygame.draw.circle(surface, BG, center, s(14))
+    pygame.draw.circle(surface, (255, 255, 255), center, s(12))
+    pygame.draw.circle(surface, HERO, center, s(9))
+
+
+def draw_board(screen, env: MiniDungeon, *, tint: dict[Coord, tuple] | None = None,
+               trail: list[Coord] | tuple = (), targets=(), active: Coord | None = None,
+               faded: bool = False, highlight: Coord | None = None,
+               aim_key: str = T["click"]) -> None:
+    """Cala plansza: numery, teren (z opcjonalna warstwa cieplna), slad, obiekty, postacie,
+    cele rzutu. `faded` przyciemnia obiekty i postacie, gdy glowna informacja jest kolor."""
+
+    tint = tint or {}
+    for column in range(env.width):
+        text(screen, str(column), (cell_rect((0, column)).centerx, origin[1] - LABEL // 2), 10,
+             FAINT, "mono", "center")
+    for row in range(env.height):
+        text(screen, str(row), (origin[0] - 3, cell_rect((row, 0)).centery), 10, FAINT, "mono",
+             "midright")
     for row in range(env.height):
         for column in range(env.width):
-            is_wall = env.terrain[row][column] == WALL
-            color = color_scheme["#"] if is_wall else COLOR_FLOOR
-            pygame.draw.rect(screen, color, cell_rect((row, column)))
-    glyph_render(screen, env.entrance, "E", COLOR_GATE_GLYPH)
-    for source, destination in env.portal_links.items():
-        if source < destination:  # kazda para portali raz
-            pygame.draw.line(
-                screen, COLOR_PORTAL_LINK, cell_center(source), cell_center(destination), 1
-            )
+            rect = cell_rect((row, column))
+            if env.terrain[row][column] == WALL:
+                pygame.draw.rect(screen, WALL_COLOR, rect)
+                continue
+            color = tint.get((row, column), FLOOR)
+            pygame.draw.rect(screen, color, rect)
+            edge = blend(color, (20, 22, 26), 0.10)
+            pygame.draw.line(screen, edge, rect.topright, rect.bottomright)
+            pygame.draw.line(screen, edge, rect.bottomleft, rect.bottomright)
 
+    if trail:
+        overlay = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+        last = {cell: index for index, cell in enumerate(trail)}
+        for cell, index in last.items():
+            if cell != env.hero_position:
+                alpha = round(255 * (0.2 + 0.6 * index / max(len(trail) - 1, 1)))
+                pygame.draw.circle(overlay, (*HERO, alpha), cell_center(cell), _scaled(4))
+        screen.blit(overlay, (0, 0))
 
-def object_layer_render(screen, env: MiniDungeon):
-    """Skarby, mikstury, pulapki, portale i wyjscie."""
-
+    layer = pygame.Surface(screen.get_size(), pygame.SRCALPHA) if faded else screen
+    occupied = {npc.position for npc in env.npcs.values()} | {env.hero_position}
+    if env.entrance not in occupied and env.entrance not in env.objects:
+        draw_entrance(layer, cell_rect(env.entrance))
+    numbers = portal_numbers(env)
     for cell, kind in env.objects.items():
-        symbol = SYMBOL_BY_OBJECT[kind]
-        if kind == "exit":  # sam znak, tak jak wejscie
-            glyph_render(screen, cell, symbol, COLOR_GATE_GLYPH)
-            continue
-        color = color_scheme[symbol]
         rect = cell_rect(cell)
-        if kind == "trap":
-            pygame.draw.polygon(screen, color, [rect.midtop, rect.bottomleft, rect.bottomright])
-        elif kind == "portal":
-            pygame.draw.circle(screen, color, rect.center, block_size * 0.36, 2)
-        elif kind == "potion":
-            pygame.draw.circle(screen, color, rect.center, block_size * 0.28)
-        else:
-            pygame.draw.rect(screen, color, rect.inflate(-block_size * 0.3, -block_size * 0.3))
-        if kind == "treasure":
-            glyph_render(screen, cell, symbol, COLOR_GLYPH)
-
-
-def javelin_render(screen, env: MiniDungeon):
-    """Lezacy oszczep."""
-
-    if env.javelin_position is None:
-        return
-    rect = cell_rect(env.javelin_position)
-    pygame.draw.line(
-        screen, color_scheme["j"],
-        (rect.left + block_size * 0.2, rect.bottom - block_size * 0.2),
-        (rect.right - block_size * 0.2, rect.top + block_size * 0.2), 3,
-    )
-
-
-def npc_layer_render(screen, env: MiniDungeon):
-    # initial_order to kolejnosc tur w silniku - daje deterministyczny rysunek
+        {"treasure": draw_treasure, "potion": draw_potion, "trap": draw_trap,
+         "exit": draw_exit}.get(kind, lambda *_: None)(layer, rect)
+        if kind == "portal":
+            draw_portal(layer, rect, numbers.get(cell))
+    if env.javelin_position is not None and env.javelin_position not in occupied:
+        draw_javelin(layer, cell_rect(env.javelin_position))
     for npc in sorted(env.npcs.values(), key=lambda value: value.initial_order):
-        npc_render(screen, npc)
+        draw_npc(layer, npc)
+    draw_hero(layer, env)
+    if faded:
+        layer.set_alpha(115)
+        screen.blit(layer, (0, 0))
 
-
-def npc_render(screen, npc: NPC):
-    symbol = SYMBOL_BY_NPC_KIND[npc.kind]
-    rect = cell_rect(npc.position).inflate(-block_size * 0.2, -block_size * 0.2)
-    pygame.draw.rect(screen, color_scheme[symbol], rect)
-    pygame.draw.rect(screen, COLOR_OUTLINE, rect, 1)
-    glyph_render(screen, npc.position, symbol, COLOR_GLYPH)
-    badge_render(screen, npc, rect)
-
-
-def badge_render(screen, npc: NPC, sprite: pygame.Rect):
-    """Stan potwora: ogluszenie, moc, HP."""
-
-    if npc.stunned_actions > 0:
-        label = f"z{npc.stunned_actions}"
-    elif npc.kind == "blob":
-        label = str(npc.power)
-    elif npc.kind == "ogre":
-        label = f"{npc.hp}{'*' if npc.fancy else ''}"
-    elif npc.hp is not None and npc.hp > 1:
-        label = str(npc.hp)
-    else:
-        return
-    text = font(max(10, int(block_size * 0.4))).render(label, True, COLOR_GLYPH)
-    inset = max(2, int(block_size * 0.08))
-    screen.blit(text, text.get_rect(bottomright=(sprite.right - inset, sprite.bottom - inset)))
-
-
-def player_render(screen, env: MiniDungeon):
-    # kolo mniejsze od kafla, wiec ogluszony Minitaur pod bohaterem zostaje widoczny
-    center = cell_center(env.hero_position)
-    pygame.draw.circle(screen, color_scheme["@"], center, block_size * 0.3)
-    pygame.draw.circle(screen, COLOR_OUTLINE, center, block_size * 0.3, 2)
-
-
-def targets_render(screen, env: MiniDungeon, targets: dict[Coord, Action], active: Coord | None):
+    if highlight is not None:
+        pygame.draw.rect(screen, BG, cell_rect(highlight), 2)
     for cell in targets:
-        pygame.draw.rect(screen, COLOR_TARGET, cell_rect(cell), 3 if cell == active else 1)
+        rect = cell_rect(cell).inflate(-2, -2)
+        if cell == active:
+            pygame.draw.rect(screen, ACCENT, rect, 2, border_radius=4)
+        else:
+            dashed_rect(screen, ACCENT, rect)
     if active is not None:
-        pygame.draw.line(
-            screen, COLOR_TARGET, cell_center(env.hero_position), cell_center(active), 1
-        )
+        (hr, hc), (tr, tc) = env.hero_position, active
+        if max(abs(hr - tr), abs(hc - tc)) > 1:  # przy sasiednim kaflu linia tylko zaslania
+            dashed_line(screen, ACCENT, cell_center(env.hero_position), cell_center(active))
+        npc = next(npc for npc in env.npcs.values() if npc.position == active)
+        label = (T["aim_minitaur"] if npc.kind == "minitaur"
+                 else T["aim"].format(name=T["names"][npc.kind], hp=npc.hp or 1))
+        _tooltip(screen, label, cell_rect(active), aim_key)
 
 
-def glyph_render(screen, cell: Coord, symbol: str, color):
-    if block_size < 16:  # przy malym kaflu litery robia sie nieczytelne
-        return
-    text = font(max(12, int(block_size * 0.85))).render(symbol, True, color)
-    ink = text.get_bounding_rect()  # centrujemy widoczne piksele, nie caly font
-    center_x, center_y = cell_center(cell)
-    screen.blit(text, (round(center_x - ink.centerx), round(center_y - ink.centery)))
+def _tooltip(screen, label: str, target: pygame.Rect, key_label: str) -> None:
+    body = font(12).size(label)
+    key = font(10, "mono").size(key_label)
+    box = pygame.Rect(0, 0, 10 + body[0] + 8 + key[0] + 10 + 10, 28)
+    box.midtop = (target.centerx, target.bottom + 6)
+    box.clamp_ip(screen.get_rect())
+    pygame.draw.rect(screen, BG, box, border_radius=6)
+    pygame.draw.rect(screen, ACCENT, box, 1, border_radius=6)
+    text(screen, label, (box.left + 10, box.centery), 12, TEXT, anchor="midleft")
+    keycap(screen, (box.right - 10 - key[0] - 10, box.centery - 9), key_label)
 
 
-def hud_render(screen, env: MiniDungeon, log):
-    top = block_max_size * env.height + 8
+def keycap(surface, pos, label: str) -> int:
+    """Klawisz w stylu nasadki; zwraca szerokosc."""
 
-    screen.blit(
-        font(24).render(
-            f"HP {env.hero_hp}/{env.PLAYER_MAX_HP}    "
-            f"javelin: {'true' if env.javelin_held else 'false'}    "
-            f"tura {env.metrics.turns_taken}",
-            True, COLOR_TEXT,
-        ),
-        (10, top),
-    )
-    screen.blit(
-        font(20).render(
-            "WSAD - ruch,  klik - rzut oszczepem,  R - restart,  Esc - koniec",
-            True, COLOR_TEXT_DIM,
-        ),
-        (10, top + 24),
-    )
-    for index, entry in enumerate(log):
-        screen.blit(font(20).render(entry, True, COLOR_TEXT_DIM), (10, top + 44 + index * 18))
-
-
-def banner_render(screen, env: MiniDungeon):
-    """Ekran konca gry na calym oknie: tylko wynik."""
-
-    width, height = screen.get_size()
-    overlay = pygame.Surface((width, height), pygame.SRCALPHA)
-    overlay.fill((12, 12, 16, 190))
-    screen.blit(overlay, (0, 0))
-    won = env.outcome == "exit"
-    text = font(64).render("Wygrana" if won else "Przegrana", True,
-                           (96, 220, 120) if won else (226, 72, 72))
-    screen.blit(text, text.get_rect(center=(width // 2, height // 2)))
-
-
-_fonts: dict[int, pygame.font.Font] = {}
-
-
-def font(size: int) -> pygame.font.Font:
-    """Fonty tworzone raz, nie w kazdej klatce."""
-
-    if size not in _fonts:
-        _fonts[size] = pygame.font.Font(None, size)
-    return _fonts[size]
-
+    width = font(11, "mono").size(label)[0] + 12
+    rect = pygame.Rect(pos[0], pos[1], width, 19)
+    pygame.draw.rect(surface, KEY_BG, rect, border_radius=4)
+    pygame.draw.rect(surface, KEY_EDGE, rect, 1, border_radius=4)
+    pygame.draw.line(surface, KEY_EDGE, (rect.left + 3, rect.bottom),
+                     (rect.right - 4, rect.bottom), 1)
+    text(surface, label, rect.center, 11, TEXT, "mono", "center")
+    return width
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Punkt wejscia minidungeons-play."""
+    """Punkt wejscia minidungeons-play: okno w trybie gry."""
 
     args = build_parser().parse_args(argv)
     if not args.map.exists():
         raise SystemExit(f"Nie znaleziono mapy: {args.map}")
     if args.tile_size:
         set_block_size(args.tile_size)
+    from minidungeons.frontend.app import run_app
 
-    env = MiniDungeon(args.map, rules_path=args.rules, portal_pairs_path=args.portal_pairs)
-    print(f"Mapa: {args.map.name} ({env.height}x{env.width})  wejscie: {env.entrance}")
-
-    pygame.init()
-    try:
-        run(env, fps=args.fps)
-    finally:
-        pygame.quit()
-
-
-def run(env: MiniDungeon, *, fps: int = FPS) -> None:
-    screen_width = max(block_max_size * env.width, MIN_WINDOW_WIDTH)
-    screen_height = block_max_size * env.height + HUD_HEIGHT
-    screen = pygame.display.set_mode((screen_width, screen_height))
-    pygame.display.set_caption(f"MiniDungeons 2 - {env.map_path.name}")
-    clock = pygame.time.Clock()
-
-    log: deque[str] = deque(maxlen=LOG_LINES)
-    targets = throw_targets(env)
-    running = True
-
-    while running:
-        action: Action | None = None
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN:
-                if event.key in {pygame.K_ESCAPE, pygame.K_q}:
-                    running = False
-                elif event.key == pygame.K_r:
-                    env.reset()
-                    log.clear()
-                    targets = throw_targets(env)
-                elif event.key in MOVE_KEYS:
-                    action = Action.move(MOVE_KEYS[event.key])
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                npc = check_npc(event.pos, env)
-                if npc is not None and npc.position in targets:
-                    action = targets[npc.position]
-
-        if action is not None and not env.done and action in env.legal_actions():
-            _, info = env.step(action)
-            for event in info["events"]:
-                described = describe_event(event)
-                if described:
-                    log.append(described)
-            targets = throw_targets(env)
-
-        hovered = cell_at(pygame.mouse.get_pos(), env)
-        active = hovered if hovered in targets else None
-
-        screen.fill(COLOR_OUTLINE)
-        background_render(screen, env)
-        object_layer_render(screen, env)
-        javelin_render(screen, env)
-        targets_render(screen, env, targets, active)
-        npc_layer_render(screen, env)
-        player_render(screen, env)
-        hud_render(screen, env, log)
-        if env.done:
-            banner_render(screen, env)
-
-        pygame.display.flip()
-        clock.tick(fps)
+    run_app("play", map_path=args.map, rules=args.rules, portal_pairs=args.portal_pairs,
+            fps=args.fps)
 
 
 def build_parser() -> argparse.ArgumentParser:

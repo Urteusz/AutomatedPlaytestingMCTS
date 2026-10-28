@@ -32,7 +32,7 @@ flowchart LR
     Evl --> Run
     Evl --> Fit[domain/gp_fitness: f = utility persony]
     Fit --> MCTS
-    Evl --> Pols[(data/rules/evolved_policies*.json)]
+    Evl --> Pols[(data/rules/evolved_policies.json)]
     Pols --> Pol
     Env --> Rules[(data/rules)]
     Env --> Maps[(data/maps/md2/benchmark)]
@@ -144,14 +144,25 @@ komendę, a policzone próby zostaną pominięte. `--restart` nadpisuje plik od 
 
 ## Raport z policzonych wyników
 
-Sama tabela z istniejącego CSV, bez uruchamiania prób:
+Wszystkie wyniki pracy w jednym pliku, bez liczenia partii od nowa:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\wyniki.py
+```
+
+Skrypt czyta obowiązujące CSV i pisze `data/results/WYNIKI.md` oraz wykresy
+do `data/results/wykresy/`. Każda sekcja raportu odpowiada na jedno pytanie:
+Tabela II artykuł vs nasze, GP vs UCB1 i PPO vs MCTS (test Welcha na agregacie
+i mapa po mapie, jak Tabele III/IV), odrębność person, mapy treningowe vs
+testowe, budżet 3 mln iteracji, korelacje cech map (Pearson), krzywe GP i PPO,
+heatmapy wszystkich map. Interaktywna heatmapa:
+`python -m src.minidungeons.frontend.heatmap --results data\results\<plik>.csv`.
+
+Sama Tabela II z jednego CSV:
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.minidungeons.cli.mcts_experiment --report-only --out data\results\ucb1_bfs.csv
 ```
-
-Drukuje układ z Tabeli II — Monsters, Potions, Treasures, Interactive Objects,
-Win Rate oraz Time — jako średnia ± 95% przedział ufności dla R, MK, TC i C.
 
 ## Pomiar z konwencjami — obowiązujące wyniki
 
@@ -162,13 +173,13 @@ w kolumnie `search_policy`. Baseline i ewoluowane GP w tej samej konwencji:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\final_experiment.py --tag UCB1_BFS --policy ucb1 --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ucb1_bfs.csv
-.\.venv\Scripts\python.exe scripts\final_experiment.py --tag OURS_BFS_FIX --policy ours --policies data\rules\evolved_policies_bfs_fix_fitness.json --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ours_bfs_fix.csv
+.\.venv\Scripts\python.exe scripts\final_experiment.py --tag OURS_BFS_FIX --policy ours --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ours_bfs_fix.csv
 ```
 
 Formuły GP wybiera `scripts/select_runs.py` (C++, 6 map treningowych × 20
-seedów, reguła `core` z artykułu albo `fitness`), a `scripts/native_budget.py`
-gra UCB1 lub GP z budżetem iteracji z artykułu (3 mln). Tabelę zbiorczą MCTS
-i PPO drukuje `scripts/table_rl_mcts.py`.
+seedów, reguła `fitness`) i zapisuje je do `data/rules/evolved_policies.json`,
+z którego domyślnie czyta `--policy ours`. `scripts/native_budget.py` gra UCB1
+z budżetem iteracji z artykułu (3 mln).
 
 ## Ewolucja tree policy
 
@@ -230,7 +241,8 @@ szybszy kod dałby tam więcej węzłów, a nie ten sam pomiar szybciej.
 w konwencji MCTS (+ opcjonalny bonus za wyjście), obserwacja to wycinek 39×39
 wokół bohatera, nielegalne akcje maskuje MaskablePPO. Opcje: maska pętli
 (`--max-wait`), tarcza przed śmiercią (`--shield`), symetrie map (`--augment`),
-mapy z generatora (`--generated`, `rl/mapgen.py`). `model.zip` to punkt
+mapy z generatora (`--generated`, `rl/mapgen.py`), kompas do potworów, skarbów
+i mikstur (`--compass`, kanały odległości BFS jak PE do wyjścia). `model.zip` to punkt
 kontrolny z najwyższą użytecznością na mapach treningowych, `--resume` dotrenowuje.
 
 ```powershell
@@ -238,63 +250,49 @@ kontrolny z najwyższą użytecznością na mapach treningowych, `--resume` dotr
 .\.venv\Scripts\python.exe -m src.minidungeons.rl.evaluate --variant ppo_gen --personas runner --deterministic --out data\results\rl_eval\ppo_gen_argmax_runner.csv
 ```
 
-Ramiona w `data/results/`: `ppo_ego` (6 map GP + symetrie), `ppo_gen` (mapy
-z generatora + 6 map GP), `ppo_gen_lb` (jak `ppo_gen`, bonus 0,25),
-`ppo_ego11`, `ppo_ego11_lb` (uczone na wszystkich 11 mapach oceny —
-transdukcyjne, nie porównywać wprost z GP). Ocena: 11 map × 50 prób, akcje
-próbkowane albo argmax. Ślady partii obejrzy `frontend/replay.py`.
+Obowiązujący model to `data/results/ppo_gen/` (75% map z generatora + 6 map
+treningowych GP). Ocena: 11 map × 50 prób, akcje próbkowane i argmax
+(`rl_eval/ppo_gen_{sample,argmax}_<persona>.csv`, scalone przez
+`scripts/merge_ppo_eval.py` do `ppo_gen_{sample,argmax}.csv`). Pozostałe warianty
+(6 map, 11 map, bonus 0,25, kompas) są w `archive/`. Ślady partii obejrzy
+`frontend/replay.py`.
 
-## Ręczna rozgrywka
+## Okno: gra, odtwarzacz, heatmapa
+
+Jedno okno z trzema trybami przełączanymi `F1`/`F2`/`F3` albo zakładkami u góry
+panelu. Mapa jest wspólna dla trybów: `[` i `]` zmieniają ją wszędzie, więc
+z gry na danej mapie przechodzi się od razu do jej heatmapy. Wymaga `pygame-ce`
+(`pip install -e .[gui]`). Teksty interfejsu są w `frontend/teksty.json`;
+font IBM Plex wystarczy położyć w `frontend/fonts/`, inaczej okno bierze
+systemowy Segoe UI i Consolas.
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.minidungeons.frontend.game_loop --map data\maps\md2\benchmark\map04.txt
+.\.venv\Scripts\python.exe -m src.minidungeons.frontend.replay --map map08 --persona completionist
+.\.venv\Scripts\python.exe -m src.minidungeons.frontend.heatmap --map map04 --persona completionist --scale sqrt
 ```
 
-WSAD lub strzałki to ruch, klik w potwora z linią wzroku (albo Tab i Enter) to
-rzut oszczepem, `R` restartuje partię. Wymaga `pygame-ce`
-(`pip install -e .[gui]`).
+Każda komenda otwiera to samo okno w innym trybie. Bez `--results` odtwarzacz
+i heatmapa biorą UCB1 (`ucb1_bfs.csv`), GP (`ours_bfs_fix.csv`) i PPO
+(`ppo_gen_sample.csv`) z `data/results/` razem ze śladami `*_paths.jsonl`.
+Brak pliku albo partii pokazuje komunikat z następnym krokiem zamiast błędu.
 
-## Heatmapa odwiedzin
-
-Plansza z ręcznej rozgrywki z nałożoną średnią liczbą wizyt bohatera na kaflu
-w przeliczeniu na jedną partię, w jednobarwnej skali czerwieni (wielkość koduje
-jasność, nie odcień). Kafle nieodwiedzone zostają szare. Wymaga `pygame-ce`
-(`pip install -e .[gui]`).
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.frontend.heatmap
-```
-
-Bez argumentów bierze wszystkie pliki z `data/results/`, które mają obok siebie
-ślady partii (`ucb1_bfs.csv` → `ucb1_bfs_paths.jsonl`). Konkretny wybór na start:
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.frontend.heatmap --results data\results\ucb1_bfs.csv --map map04 --persona completionist --scale sqrt
-```
-
-Pod planszą jest pasek zakładek — `SREDNIA` i po jednej na personę — z win rate
-danej persony na bieżącej mapie.
-
-| Klawisz | Działanie |
+| Tryb | Klawisze |
 | --- | --- |
-| Tab | następna persona (to samo robi klik w zakładkę) |
-| ← → | mapa |
-| `F` | przełączenie pliku wyników |
-| `W` | filtr: wszystkie partie / tylko wygrane / tylko przegrane |
-| `L` | skala: liniowa / sqrt / log |
-| `S` | zapis PNG do `data/results/heatmaps/` |
+| Gra | WASD albo strzałki: ruch; klik w potwora w zasięgu: rzut oszczepem; `Z` cofa ruch; `R` od nowa; `L` legenda |
+| Odtwarzacz | spacja: pauza; ← →: krok; `Home`/`End`; `Tab` agent; `P` persona; `N` próba (`Shift` wstecz); `+`/`-` tempo; klik w oś czasu przewija |
+| Heatmapa | `A` agent; `P` persona; `S` skala; `1`–`9`, `0`, `-`: mapa po numerze; klik w kafel przypina odczyt; `E` zapis PNG do `data/results/wykresy/` |
 
-Konwencje liczenia:
+Konwencje heatmapy:
 
-- średnia jest na partię, nie na krok — kafel odwiedzony dwa razy w jednej
+- średnia jest na partię, nie na krok: kafel odwiedzony dwa razy w jednej
   partii liczy się podwójnie, więc heatmapa pokazuje też zawracanie;
-- widok zbiorczy to średnia średnich po personach, żeby persona z dłuższymi
-  partiami nie przesłoniła pozostałych;
-- filtr wygranych i win rate na zakładkach pochodzą z CSV (ślad nie zapisuje
-  wyniku partii); win rate na zakładce jest zawsze z całego CSV, niezależnie
-  od filtra;
-- rozkład wizyt ma ciężki ogon, więc do rzadko odwiedzanych rejonów służą
-  skale `sqrt` i `log`.
+- widok zbiorczy (`Śr.`) to średnia średnich po personach, żeby persona
+  z dłuższymi partiami nie przesłoniła pozostałych;
+- skala jest jednobarwna (wielkość koduje jasność, nie odcień); rozkład wizyt
+  ma ciężki ogon, więc do rzadko odwiedzanych rejonów służą `√` i `log`;
+- tabela pod skalą to średnie z CSV dla wszystkich person na tej mapie,
+  wiersz pokazywanej persony jest podświetlony.
 
 ## Użycie z Pythona
 
@@ -330,11 +328,14 @@ data/                         niezmienne wejścia eksperymentu
   maps/md2/benchmark/         11 map, manifest i pary portali
   maps/md2/source-images/     obrazy źródłowe i siatki kontrolne
   rules/                      parametry silnika, person i polityk (JSON)
-  results/                    obowiązujące wyniki (poza gitem): ucb1_bfs.csv,
-                              ours_bfs*.csv (off, x10, on, fix), gp_runs_bfs*.json,
-                              gp_generations_bfs*.csv, ucb1_native_3m.csv,
-                              ppo_*/ (modele, krzywe), rl_eval/ (oceny PPO),
-                              ślady *_paths.jsonl
+  results/                    obowiązujące wyniki (poza gitem), po jednym na metodę:
+                                UCB1  ucb1_bfs.csv (+ ucb1_native_3m.csv, budżet 3 mln)
+                                GP    ours_bfs_fix.csv, gp_runs_bfs_fix.json,
+                                      gp_generations_bfs_fix.csv
+                                PPO   ppo_gen/ (modele, krzywe), rl_eval/ppo_gen_*,
+                                      ppo_gen_{sample,argmax}.csv
+                              ślady *_paths.jsonl obok CSV; raport WYNIKI.md
+                              i wykresy/ ze scripts/wyniki.py
 docs/
   rules/                      zasady gry i decyzje rekonstrukcyjne
   project/                    plan pracy inżynierskiej

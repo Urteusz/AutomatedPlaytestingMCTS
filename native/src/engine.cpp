@@ -5,8 +5,6 @@
 
 namespace md2 {
 
-// --- budowa poziomu ---------------------------------------------------------
-
 bool Level::sight_is_clear(int start, int end) const {
     // Port `MiniDungeon._sight_is_clear` - DDA na liczbach calkowitych.
     int start_row = row_of(start), start_col = col_of(start);
@@ -191,8 +189,6 @@ std::shared_ptr<Level> Level::build(const std::vector<std::string>& rows,
     level->compute_los();
     return level;
 }
-
-// --- stan -------------------------------------------------------------------
 
 void State::reset(const Level& lvl) {
     level = &lvl;
@@ -542,8 +538,6 @@ void State::apply_npc_object(int npc_id) {
         teleport_npc(npc_id);
     }
 }
-
-// --- szukanie drogi ---------------------------------------------------------
 
 int State::next_step_bfs(int start, int goal, int actor_id) const {
     const int ncells = level->ncells;

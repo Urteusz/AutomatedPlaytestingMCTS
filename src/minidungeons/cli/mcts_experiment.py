@@ -60,7 +60,6 @@ SCHEMA = CsvSchema(
         {"monster_ratio", "potion_ratio", "treasure_ratio", "interactive_ratio", "time_sec"}
     ),
 )
-FIELDS = list(SCHEMA.fields)  # zgodnosc wsteczna dla skryptow analitycznych
 
 TABLE_PERSONAS = (
     ("R", "runner"),
@@ -140,7 +139,7 @@ def summarize(rows: list[Row], tree_policy: str = "ucb1") -> None:
     }
     label_width, value_width = 21, 16
     title = TABLE_TITLES.get(tree_policy, tree_policy)
-    print(f"\n=== {title} — TABELA II (średnia ± 95% CI) ===")
+    print(f"\n=== {title} - TABELA II (srednia ± 95% CI) ===")
     print(
         f"{'Metric':<{label_width}}"
         + "".join(f"{short:>{value_width}}" for short, _ in TABLE_PERSONAS)
@@ -150,13 +149,13 @@ def summarize(rows: list[Row], tree_policy: str = "ucb1") -> None:
         for _, persona in TABLE_PERSONAS:
             persona_rows = grouped[persona]
             if not persona_rows:
-                cells.append("—")
+                cells.append("-")
                 continue
             mean, ci95 = mean_with_ci95([float(row[field_name]) for row in persona_rows])
             cells.append(format_table_value(mean, ci95, percentage))
         print(f"{label:<{label_width}}" + "".join(f"{cell:>{value_width}}" for cell in cells))
     print(
-        f"{'Liczba prób (n)':<{label_width}}"
+        f"{'Liczba prob (n)':<{label_width}}"
         + "".join(f"{len(grouped[persona]):>{value_width}}" for _, persona in TABLE_PERSONAS)
     )
 

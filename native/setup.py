@@ -1,10 +1,10 @@
-"""Budowa modułu `md2native`.
+"""Budowa modulu `md2native`.
 
     pip install pybind11 setuptools
     python native/setup.py build_ext --inplace
 
-Moduł ładuje obok tego pliku (`native/md2native*.pyd` na Windows,
-`.so` na Linuksie), więc `native/` wystarczy dodać do `sys.path`.
+Modul laduje obok tego pliku (`native/md2native*.pyd` na Windows,
+`.so` na Linuksie), wiec `native/` wystarczy dodac do `sys.path`.
 """
 
 from __future__ import annotations
@@ -16,10 +16,9 @@ from setuptools import Extension, setup
 
 try:
     import pybind11
-except ImportError:  # pragma: no cover - komunikat jest tu ważniejszy niż traceback
+except ImportError:
     sys.exit("Brak pybind11. Uruchom: pip install pybind11 setuptools")
 
-# Ścieżka do katalogu, w którym znajduje się ten plik setup.py (native/)
 HERE = os.path.abspath(os.path.dirname(__file__))
 
 if sys.platform == "win32":
@@ -32,7 +31,7 @@ else:
 setup(
     name="md2native",
     version="0.1.0",
-    description="Natywny silnik MiniDungeons 2 + MCTS dla pętli fitnessu GP",
+    description="Natywny silnik MiniDungeons 2 + MCTS dla petli fitnessu GP",
     ext_modules=[
         Extension(
             "md2native",

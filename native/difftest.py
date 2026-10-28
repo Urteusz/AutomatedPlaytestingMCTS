@@ -1,7 +1,6 @@
 """Test roznicowy: C++ musi liczyc DOKLADNIE to samo co Python.
 
-Bez tego port jest bezwartosciowy - dokladnie tak przepadlo lustro w C#, ktore
-dalo "x195", bo liczylo mniej pracy niz silnik. Trzy poziomy, od najtanszego:
+Bez tego port jest bezwartosciowy. Trzy poziomy, od najtanszego:
 
 1. **generator** - `randbelow` z C++ wobec `random.Random(seed)._randbelow`;
 2. **silnik** - te same sekwencje akcji odegrane po obu stronach, porownanie
@@ -65,9 +64,6 @@ def action_code(action: Action) -> int:
     return 4 + int(action.target_id)
 
 
-# --- 1. generator -----------------------------------------------------------
-
-
 def test_random() -> None:
     for seed in (0, 1, 2, 7, 42, 12345):
         for bound in (2, 3, 4, 5, 7, 16, 17, 100):
@@ -76,9 +72,6 @@ def test_random() -> None:
             expected = [rng._randbelow(bound) for _ in range(200)]
             check(native == expected, f"RNG rozjechal sie dla seed={seed}, bound={bound}")
     print("1. generator losowy: OK" if not failures else "1. generator losowy: BLAD")
-
-
-# --- 2. silnik --------------------------------------------------------------
 
 
 def state_fingerprint(env: MiniDungeon) -> tuple:
@@ -126,9 +119,6 @@ def test_engine(walks: int = 20, length: int = 120) -> None:
                     )
     print(f"2. silnik ({len(MAP_PATHS)} map x {walks} przebiegow): "
           + ("OK" if mismatches == 0 else f"BLAD w {mismatches} przebiegach"))
-
-
-# --- 3. cala partia ---------------------------------------------------------
 
 
 def python_sequence(formula: str, persona: str, map_path: Path, seed: int, iterations: int,

@@ -76,8 +76,6 @@ struct NpcSpec {
     int cell;
 };
 
-// --- poziom (niemutowalny, wspoldzielony przez wszystkie klony) --------------
-
 class Level {
 public:
     int width = 0, height = 0, ncells = 0;
@@ -130,8 +128,6 @@ private:
     bool line_of_sight(int start, int end) const;
 };
 
-// --- stan partii ------------------------------------------------------------
-
 struct Npc {
     std::uint8_t kind;
     std::uint8_t alive;
@@ -168,7 +164,6 @@ struct State {
     int legal_actions(ActionCode* out) const;
     void step(ActionCode action);
 
-    // --- metryki ---
     static double ratio(int numerator, int denominator) {
         return denominator ? static_cast<double>(numerator) / denominator : 0.0;
     }

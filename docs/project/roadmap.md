@@ -93,8 +93,8 @@ czy agent uczący się przez wzmocnienie odtworzy te same style.
 | MCTS-UCB1, jedno drzewo na mapę | gotowe (`domain/mcts.py`) |
 | Eksperyment wznawialny + raport Tabeli II | gotowe (`cli/mcts_experiment.py`) |
 | Baseline UCB1 na pełnym zakresie | gotowe (`data/results/ucb1_bfs.csv`) |
-| MCTS z ewoluowaną polityką drzewa (GP) | gotowe: ewolucja i ocena (`cli/evolve.py`, `data/results/ours_bfs.csv`, `ours_bfs10.csv`, `gp_generations_bfs.csv`, `gp_runs_bfs.json`) |
-| PPO jako rozszerzenie porównawcze | do zrobienia |
+| MCTS z ewoluowaną polityką drzewa (GP) | gotowe: ewolucja i ocena (`cli/evolve.py`, `data/results/ours_bfs_fix.csv`, `gp_generations_bfs_fix.csv`, `gp_runs_bfs_fix.json`) |
+| PPO jako rozszerzenie porównawcze | gotowe (`rl/`, `data/results/ppo_gen/`, `rl_eval/ppo_gen_*`) |
 | Analiza cech poziomów, tabele i wykresy | do zrobienia |
 | Testy statystyczne | do zrobienia |
 

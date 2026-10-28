@@ -59,7 +59,7 @@ rekonstrukcyjne odpowiadają oryginalnemu kodowi autorów.
 
 ## Obowiązujące konwencje pomiaru
 
-Wyniki w `data/results/` (`ucb1_bfs`, `ours_bfs`, `ours_bfs10`) liczone są
+Wyniki w `data/results/` (`ucb1_bfs`, `ours_bfs_fix`, oceny PPO `ppo_gen`) liczone są
 w jednej konwencji, zapisanej w kolumnie `search_policy`:
 
 | Pole | Wartość | Znaczenie |
@@ -68,6 +68,7 @@ w jednej konwencji, zapisanej w kolumnie `search_policy`:
 | `pe` | `normalized` | ten sam `PE` jako terminal ewoluowanej tree policy |
 | `ic` | `mean3` | `IC` = średnia z `MR`, `PR`, `TR` |
 | `fallback` | `visits` | sekwencja awaryjna schodzi po liczbie odwiedzin |
+| `pe_portals` | `off` | BFS do wyjścia w `PE` nie przechodzi przez portale |
 
 Ewolucja GP i ramię oceniające używają tych samych konwencji. Kalibracja
 opisana niżej (`PE` binarne) jest wcześniejszym etapem i uzasadnia wybór

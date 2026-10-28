@@ -638,7 +638,7 @@ class MiniDungeon:
         return self._move_npc_or_stay(npc, next_position, reason="no_path")
 
     def _act_wizard(self, npc: NPC) -> list[dict[str, object]]:
-        # MCTS §IV: czar w LOS do 5 kafli, podejscie w LOS powyzej; bez LOS brak akcji
+        # MCTS sekcja IV: czar w LOS do 5 kafli, podejscie w LOS powyzej; bez LOS brak akcji
         # (opis MD2 tego warunku nie ma - patrz `wizard_without_los`)
         if self.has_line_of_sight(npc.position, self.hero_position):
             distance = self.sight_distance(npc.position, self.hero_position)

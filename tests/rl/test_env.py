@@ -174,6 +174,22 @@ class RewardTests(unittest.TestCase):
         self.assertEqual(gains[:-1], [0.0] * (len(gains) - 1))
         self.assertAlmostEqual(gains[-1], 2.5)
 
+    def test_persona_bonus_scales_with_the_persona_metric(self) -> None:
+        plain = MiniDungeonsEnv("treasure_collector", maps=("map08",))
+        bonus = MiniDungeonsEnv("treasure_collector", maps=("map08",), win_bonus=2.0,
+                                bonus="persona")
+        path = shortest_exit_path(plain)
+        plain.reset()
+        bonus.reset()
+        for action in path:
+            _, r_plain, *_ = plain.step(action)
+            _, r_bonus, terminated, *_ = bonus.step(action)
+        self.assertTrue(terminated and bonus.env.metrics.reached_exit)
+        share = bonus.metrics()["treasure_ratio"]
+        self.assertAlmostEqual(r_bonus - r_plain, 2.0 * share)
+        runner = MiniDungeonsEnv("runner", maps=("map08",), win_bonus=2.0, bonus="persona")
+        self.assertEqual(runner._bonus_share(), 1.0)
+
     def test_utility_matches_the_mcts_convention(self) -> None:
         """Nagroda PPO musi byc ta sama funkcja, ktora MCTS propaguje w drzewie."""
 
@@ -307,6 +323,29 @@ class LoopMaskTests(unittest.TestCase):
             env.step(east)
             self.assertTrue(env.action_masks()[west])
             env.step(west)
+
+
+class CompassTests(unittest.TestCase):
+    def test_compass_peaks_on_objects_and_falls_with_distance(self) -> None:
+        env = MiniDungeonsEnv("treasure_collector", maps=("map03",), compass=True)
+        observation, _ = env.reset()
+        self.assertEqual(observation.shape[0], len(CHANNELS) + 3)
+        row, column = env.env.hero_position
+        channel = env.channel["to_treasure"]
+        treasures = [cell for cell, kind in env.env.objects.items() if kind == "treasure"]
+        for r, c in treasures:
+            self.assertEqual(observation[channel, r - row + RADIUS, c - column + RADIUS], 255)
+        r, c = treasures[0]
+        for d_row, d_column in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            neighbour = (r + d_row, c + d_column)
+            if env.env.terrain[neighbour[0]][neighbour[1]] != "#" and neighbour not in treasures:
+                seen = observation[channel, neighbour[0] - row + RADIUS,
+                                   neighbour[1] - column + RADIUS]
+                self.assertLess(seen, 255)
+
+    def test_compass_is_off_by_default(self) -> None:
+        observation, _ = MiniDungeonsEnv("runner").reset(seed=0)
+        self.assertEqual(observation.shape[0], len(CHANNELS))
 
 
 class ShieldTests(unittest.TestCase):

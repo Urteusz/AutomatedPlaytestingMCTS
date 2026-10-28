@@ -121,7 +121,7 @@ class RulesEngineTests(unittest.TestCase):
         self.assertEqual(8, env.hero_hp)
 
     def test_wizard_approaches_only_from_beyond_its_spell_range(self):
-        """MCTS §IV: czar w LOS do 5 kafli, podejscie w LOS powyzej 5 kafli."""
+        """MCTS sekcja IV: czar w LOS do 5 kafli, podejscie w LOS powyzej 5 kafli."""
 
         env = self.make_env("##########", "#E......w#", "#X.......#", "##########")
         env.step(Action.move("E"))  # dystans 6 > 5, wiec wizard podchodzi

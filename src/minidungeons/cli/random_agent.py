@@ -57,7 +57,7 @@ def main() -> None:
     rng = random.Random(args.seed)
     env = MiniDungeon(args.map)
     print(f"Mapa: {args.map} ({env.height}x{env.width})")
-    print(f"Wejście: {env.entrance}  Wyjście: {env.exit}  "
+    print(f"Wejscie: {env.entrance}  Wyjscie: {env.exit}  "
           f"ruleset: {env.rules.data['ruleset_id']}\n")
 
     if args.trials == 1:
@@ -87,7 +87,7 @@ def main() -> None:
         totals["monsters"] += metrics.monsters_slain
         totals["potions"] += metrics.potions_drunk
     count = args.trials
-    print(f"=== STATYSTYKA: {count} prób ===")
+    print(f"=== STATYSTYKA: {count} prob ===")
     print(f"  win rate      : {totals['wins'] / count:.0%}")
     print(f"  death rate    : {totals['deaths'] / count:.0%}")
     for name in ("steps", "treasures", "monsters", "potions"):

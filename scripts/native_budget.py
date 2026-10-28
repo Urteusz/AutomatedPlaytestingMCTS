@@ -1,9 +1,7 @@
 """Baseline UCB1 przy budzecie iteracyjnym z artykulu (2-5 mln wezlow) - port C++.
 
-Pytanie: czy luka obliczeniowa wobec artykulu (u nas ~375 tys. iteracji w 300 s,
-u nich 2-5 mln wezlow) tlumaczy rozbieznosc win rate baseline'u. Krzywa
-"win rate od budzetu" z `ucb1_bfs.csv` przewiduje ~30-33% przy 3 mln, czyli
-DALEJ od artykulu (<15%).
+Sprawdza, czy luka obliczeniowa wobec artykulu (u nas ~375 tys. iteracji w 300 s,
+u nich 2-5 mln wezlow) tlumaczy rozbieznosc win rate baseline'u.
 
 Konwencje identyczne z `ucb1_bfs.csv` (upe=normalized, ic=mean3,
 fallback=visits), trial = seed jak w `final_experiment.py`. Budzet iteracyjny,

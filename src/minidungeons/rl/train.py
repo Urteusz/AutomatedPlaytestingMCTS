@@ -7,7 +7,8 @@ odtwarza dokladnie to srodowisko, na ktorym model sie uczyl. `model.zip` to punk
 kontrolny z najwyzsza srednia utility na mapach treningowych (jak wybor runu GP po
 mapach treningowych), `model_last.zip` - stan po ostatnim kroku; `--resume` go dotrenowuje.
 
-    python -m minidungeons.rl.train --persona runner --timesteps 5000000 --out data/results/ppo_ego
+    python -m minidungeons.rl.train --persona runner --timesteps 6000000 --shield 2 \
+        --generated 0.75 --out data/results/ppo_gen
 """
 
 from __future__ import annotations
@@ -198,6 +199,8 @@ def main() -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--win-bonus", type=float, default=1.0)
+    parser.add_argument("--bonus", choices=("flat", "persona"), default="flat",
+                        help="persona: bonus za wyjscie razy metryka persony (MS, TO, IC)")
     parser.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True,
                         help="losowe symetrie map treningowych")
     parser.add_argument("--ent-coef", type=float, default=0.02)
@@ -207,6 +210,8 @@ def main() -> None:
                         help="limit czekania tam i z powrotem; 'off' wylacza maske petli")
     parser.add_argument("--shield", type=int, default=0,
                         help="glebokosc tarczy przed smiercia (0 = wylaczona)")
+    parser.add_argument("--compass", action="store_true",
+                        help="kanaly odleglosci do potworow, skarbow i mikstur")
     parser.add_argument("--generated", type=float, default=0.0,
                         help="udzial map z rl/mapgen.py w treningu (0-1)")
     parser.add_argument("--maps", nargs="+", default=list(TRAINING_MAP_NAMES),
@@ -219,7 +224,8 @@ def main() -> None:
     out = args.out / args.persona
     out.mkdir(parents=True, exist_ok=True)
     options = dict(max_steps=args.max_steps, pe_portals=args.pe_portals,
-                   win_bonus=args.win_bonus, max_wait=args.max_wait, shield=args.shield,
+                   win_bonus=args.win_bonus, bonus=args.bonus, max_wait=args.max_wait,
+                   shield=args.shield, compass=args.compass,
                    generated=args.generated)
     (out / "config.json").write_text(json.dumps(options, indent=2), encoding="utf-8")
     (out / "maps.json").write_text(json.dumps(args.maps), encoding="utf-8")

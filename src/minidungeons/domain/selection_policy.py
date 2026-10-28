@@ -51,7 +51,7 @@ class UCB1Policy(SelectionPolicy):
                 best_node = child
 
         if best_node is None:
-            raise ValueError("Nie można wybrać dziecka: węzeł nie ma dzieci")
+            raise ValueError("Nie mozna wybrac dziecka: wezel nie ma dzieci")
 
         return best_node
 
@@ -86,7 +86,7 @@ class EvolvedPolicy(SelectionPolicy):
                 best_score = value
                 best_node = child
         if best_node is None:
-            raise ValueError("Nie można wybrać dziecka: węzeł nie ma dzieci")
+            raise ValueError("Nie mozna wybrac dziecka: wezel nie ma dzieci")
         return best_node
 
 

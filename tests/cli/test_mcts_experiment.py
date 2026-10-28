@@ -143,14 +143,14 @@ class Ucb1ReportTests(unittest.TestCase):
             summarize(rows)
         output = buffer.getvalue()
 
-        self.assertIn("TABELA II (średnia ± 95% CI)", output)
+        self.assertIn("TABELA II (srednia ± 95% CI)", output)
         self.assertIn("Metric", output)
         self.assertIn("MK", output)
         self.assertIn("TC", output)
         self.assertIn("Interactive Objects", output)
         self.assertIn("25% ± 0%", output)
         self.assertIn("12 ± 0", output)
-        self.assertIn("Liczba prób (n)", output)
+        self.assertIn("Liczba prob (n)", output)
 
 
 if __name__ == "__main__":

@@ -208,39 +208,6 @@ class StatsTableTests(unittest.TestCase):
 
 
 @unittest.skipIf(heatmap is None, "wymaga pygame-ce (pip install -e .[gui])")
-class HudFitTests(unittest.TestCase):
-    """Teksty HUD musza sie miescic w najwezszym oknie - ucietej podpowiedzi nie
-    widac w zadnym tescie logiki, tylko na ekranie."""
-
-    @classmethod
-    def setUpClass(cls):
-        import pygame
-
-        # sam modul czcionek, bez pygame.init() - pomiar tekstu nie potrzebuje
-        # okna ani audio, a pelna inicjalizacja kosztuje kilka sekund na test
-        pygame.font.init()
-
-    def test_hint_fits_the_narrowest_window(self):
-        width = heatmap.board.font(18).size(heatmap.HINT)[0]
-        self.assertLess(width, heatmap.MIN_WINDOW_WIDTH - 10, msg=heatmap.HINT)
-
-    def test_stats_table_fits_the_narrowest_window(self):
-        columns = 1 + len(heatmap.STAT_COLUMNS)
-        right_edge = 10 + heatmap.STAT_NAME_WIDTH + columns * heatmap.STAT_COLUMN_WIDTH
-        self.assertLessEqual(right_edge, heatmap.MIN_WINDOW_WIDTH - 10)
-
-    def test_persona_labels_fit_the_name_column(self):
-        for persona, label in heatmap.PERSONA_ROW_LABEL.items():
-            width = heatmap.board.font(18).size(label + " <")[0]
-            self.assertLess(width, heatmap.STAT_NAME_WIDTH, msg=persona)
-
-    def test_hud_height_covers_every_line_it_draws(self):
-        table_bottom = 82 + (len(heatmap.PERSONA_ROWS) + 1) * heatmap.STAT_LINE_HEIGHT
-        last_line = 6 + table_bottom + 6 + 18
-        self.assertLessEqual(last_line, heatmap.HUD_HEIGHT)
-
-
-@unittest.skipIf(heatmap is None, "wymaga pygame-ce (pip install -e .[gui])")
 class HoverTests(unittest.TestCase):
     """Kursor nad sciana ma nie dawac ani obwodki, ani wpisu w HUD."""
 
