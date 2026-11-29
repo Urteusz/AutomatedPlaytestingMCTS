@@ -1,4 +1,4 @@
-"""Persona utility functions from the reproduced MCTS paper."""
+"""Utility person z artykulu (eq. 2-5): suma wazonych metryk minus kara za smierc."""
 
 from __future__ import annotations
 
@@ -45,8 +45,6 @@ def utility_from_metrics(
     metrics: Mapping[str, int | float | bool],
     personas_path: str | Path | None = None,
 ) -> float:
-    """Evaluate one paper persona from a complete metric snapshot."""
-
     data = load_personas(personas_path)
     if persona not in PERSONA_NAMES:
         raise ValueError(f"Unknown persona {persona!r}; expected one of {PERSONA_NAMES}")
@@ -58,6 +56,4 @@ def utility_from_metrics(
 
 
 def utility(persona: str, environment: MiniDungeon) -> float:
-    """Evaluate a live or cloned environment state."""
-
     return utility_from_metrics(persona, environment.metric_values())

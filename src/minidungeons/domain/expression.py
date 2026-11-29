@@ -212,8 +212,6 @@ def resolve_pe(environment: MiniDungeon, pe_mode: str) -> float:
         return environment.normalized_proximity_to_exit()
     if pe_mode == "manhattan":
         return environment.manhattan_proximity_to_exit()
-    if pe_mode == "manhattan":
-        return environment.manhattan_proximity_to_exit()
     if pe_mode == "graded":
         return environment.graded_proximity_to_exit()
     raise ValueError(f"Nieznany pe_mode {pe_mode!r}; oczekiwano {PE_MODES}")
@@ -226,9 +224,8 @@ def terminal_values(environment: MiniDungeon, *, pe_mode: str = "binary") -> tup
     """
 
     metrics = environment.metric_values()
-    values = [float(metrics[METRIC_KEYS[name]]) for name in TERMINAL_ORDER]
+    values = {name: float(metrics[METRIC_KEYS[name]]) for name in TERMINAL_ORDER}
     if pe_mode != "binary":
-        values[TERMINAL_ORDER.index("PE")] = resolve_pe(environment, pe_mode)
-    max_hp = float(getattr(environment, "PLAYER_MAX_HP", 10) or 10)
-    values[TERMINAL_ORDER.index("HL")] /= max_hp
-    return tuple(values)
+        values["PE"] = resolve_pe(environment, pe_mode)
+    values["HL"] /= float(environment.PLAYER_MAX_HP)
+    return tuple(values[name] for name in TERMINAL_ORDER)

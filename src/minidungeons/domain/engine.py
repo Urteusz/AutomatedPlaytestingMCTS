@@ -1,5 +1,8 @@
-"""Deterministyczne srodowisko MiniDungeons 2; teren, obiekty, NPC, Hero i oszczep
-to osobne warstwy, zeby MCTS mogl tanio klonowac stan."""
+"""Deterministyczna gra MiniDungeons 2.
+
+Teren, obiekty, potwory i bohater to osobne warstwy: teren sie nie zmienia, wiec
+`clone()` kopiuje tylko obiekty, potwory i metryki - MCTS klonuje stan miliony razy.
+"""
 
 from __future__ import annotations
 
@@ -10,23 +13,32 @@ from dataclasses import asdict, dataclass, replace
 from heapq import heappop, heappush
 from pathlib import Path
 
-from minidungeons.domain.rules import PROJECT_ROOT, GameRules, load_rules
+from .mapgen import generate
+from .rules import PROJECT_ROOT, GameRules, load_rules
 
 Coord = tuple[int, int]
+Event = dict[str, object]
+
 WALL, EMPTY, ENTRANCE, EXIT = "#", ".", "E", "X"
 TREASURE, POTION, PORTAL, TRAP = "r", "p", "P", "^"
 GOBLIN, WIZARD, BLOB, OGRE, MINITAUR = "g", "w", "b", "o", "M"
 
 OBJECT_BY_SYMBOL = {
-    EXIT: "exit", TREASURE: "treasure", POTION: "potion",
-    PORTAL: "portal", TRAP: "trap",
+    EXIT: "exit",
+    TREASURE: "treasure",
+    POTION: "potion",
+    PORTAL: "portal",
+    TRAP: "trap",
 }
-SYMBOL_BY_OBJECT = {value: key for key, value in OBJECT_BY_SYMBOL.items()}
 NPC_KIND_BY_SYMBOL = {
-    GOBLIN: "goblin", WIZARD: "wizard", BLOB: "blob",
-    OGRE: "ogre", MINITAUR: "minitaur",
+    GOBLIN: "goblin",
+    WIZARD: "wizard",
+    BLOB: "blob",
+    OGRE: "ogre",
+    MINITAUR: "minitaur",
 }
-SYMBOL_BY_NPC_KIND = {value: key for key, value in NPC_KIND_BY_SYMBOL.items()}
+SYMBOL_BY_OBJECT = {kind: symbol for symbol, kind in OBJECT_BY_SYMBOL.items()}
+SYMBOL_BY_NPC_KIND = {kind: symbol for symbol, kind in NPC_KIND_BY_SYMBOL.items()}
 ALLOWED_MAP_SYMBOLS = {WALL, EMPTY, ENTRANCE, *OBJECT_BY_SYMBOL, *NPC_KIND_BY_SYMBOL}
 
 DIRECTION_DELTA = {"N": (-1, 0), "E": (0, 1), "S": (1, 0), "W": (0, -1)}
@@ -34,10 +46,40 @@ DIRECTION_DELTA = {"N": (-1, 0), "E": (0, 1), "S": (1, 0), "W": (0, -1)}
 LOS_GEOMETRIES = frozenset({"axis4", "axis8", "raycast"})
 LOS_DISTANCE_METRICS = frozenset({"chebyshev", "manhattan"})
 
+UTILITY_PE_MODES = ("binary", "normalized", "manhattan")
+IC_MODES = ("combined", "mean3")
+PE_PORTAL_MODES = ("on", "off")
+
+
+@dataclass(frozen=True)
+class Conventions:
+    """Jak `metric_values()` liczy PE i IC; domyslne wartosci to surowy silnik.
+
+    utility_pe: binary (0 na wyjsciu, -1 gdzie indziej), normalized (BFS), manhattan.
+    ic_mode: combined (laczny odsetek obiektow) albo mean3 (srednia MS, PD, TO).
+    pe_portals: czy BFS do wyjscia przechodzi przez portale.
+    """
+
+    utility_pe: str = "binary"
+    ic_mode: str = "combined"
+    pe_portals: str = "on"
+
+    def __post_init__(self) -> None:
+        for value, allowed, name in (
+            (self.utility_pe, UTILITY_PE_MODES, "utility_pe"),
+            (self.ic_mode, IC_MODES, "ic_mode"),
+            (self.pe_portals, PE_PORTAL_MODES, "pe_portals"),
+        ):
+            if value not in allowed:
+                raise ValueError(f"{name} musi byc jednym z {allowed}, jest {value!r}")
+
+
+DEFAULT_CONVENTIONS = Conventions()
+
 
 @dataclass(frozen=True, order=True)
 class Action:
-    """Hero's action class, depending on the type, direction and target id."""
+    """Ruch w kierunku N/E/S/W albo rzut oszczepem w potwora o danym id."""
 
     kind: str
     direction: str | None = None
@@ -55,7 +97,9 @@ class Action:
         return cls(kind="throw", target_id=int(target_id))
 
     def __str__(self) -> str:
-        return f"move:{self.direction}" if self.kind == "move" else f"throw:{self.target_id}"
+        if self.kind == "move":
+            return f"move:{self.direction}"
+        return f"throw:{self.target_id}"
 
 
 @dataclass
@@ -72,7 +116,7 @@ class NPC:
 
 @dataclass
 class Metrics:
-    """Table I gameplay metrics plus terminal flags."""
+    """Liczniki z Tabeli I i flagi konca gry."""
 
     steps_taken: int = 0
     potions_drunk: int = 0
@@ -88,71 +132,116 @@ class Metrics:
 
     def as_dict(self) -> dict[str, int | bool]:
         return {
-            "steps": self.steps_taken, "potions": self.potions_drunk,
+            "steps": self.steps_taken,
+            "potions": self.potions_drunk,
             "treasures": self.treasures_opened,
             "minitaur_knockouts": self.minitaur_knockouts,
-            "monsters": self.monsters_slain, "javelins": self.javelins_thrown,
-            "teleports": self.teleports_used, "traps": self.traps_sprung,
-            "turns": self.turns_taken, "reached_exit": self.reached_exit,
+            "monsters": self.monsters_slain,
+            "javelins": self.javelins_thrown,
+            "teleports": self.teleports_used,
+            "traps": self.traps_sprung,
+            "turns": self.turns_taken,
+            "reached_exit": self.reached_exit,
             "died": self.died,
         }
 
 
+def _ratio(numerator: float, denominator: float) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def manhattan(first: Coord, second: Coord) -> int:
+    return abs(first[0] - second[0]) + abs(first[1] - second[1])
+
+
+def offset(position: Coord, direction: str) -> Coord:
+    delta_row, delta_column = DIRECTION_DELTA[direction]
+    return position[0] + delta_row, position[1] + delta_column
+
+
+PORTAL_PAIRS_PATH = PROJECT_ROOT / "data" / "maps" / "md2" / "benchmark" / "portal_pairs.json"
+Portals = list[tuple[Coord, Coord]]
+
+
+def generated_seed(map_path: str | Path) -> int | None:
+    """Ziarno mapy `genN` z generatora; None dla mapy z pliku."""
+
+    path = Path(map_path)
+    stem = path.stem
+    if path.is_file() or not stem.startswith("gen") or not stem[3:].isdigit():
+        return None
+    return int(stem[3:])
+
+
+def read_map(map_path: str | Path, portal_pairs_path: str | Path | None = None) -> tuple[
+    list[str], Portals
+]:
+    """Wiersze mapy i pary portali: plik `.txt` (portale z JSON po nazwie) albo `genN`.
+
+    Jedyne zrodlo map dla silnika Pythona, portu C++, PPO i ewolucji GP.
+    """
+
+    seed = generated_seed(map_path)
+    if seed is not None:
+        return generate(seed)
+    path = Path(map_path).resolve()
+    try:
+        with path.open(encoding="utf-8") as handle:
+            rows = [line.rstrip("\r\n") for line in handle if line.strip()]
+    except OSError as exc:
+        raise ValueError(f"Cannot read map {path}: {exc}") from exc
+    metadata_path = Path(portal_pairs_path).resolve() if portal_pairs_path else PORTAL_PAIRS_PATH
+    if not metadata_path.exists():
+        return rows, []
+    try:
+        with metadata_path.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read portal metadata: {exc}") from exc
+    raw_pairs = data.get("maps", {}).get(path.stem, [])
+    return rows, [(tuple(pair[0]), tuple(pair[1])) for pair in raw_pairs if len(pair) == 2]
+
+
 class MiniDungeon:
-    """Cloneable state of one deterministic MiniDungeons 2 playthrough."""
+    """Jedna partia MiniDungeons 2; `clone()` daje niezalezna kopie stanu."""
 
     PLAYER_MAX_HP = 10
-    DEFAULT_PORTAL_PAIRS_PATH = (
-        PROJECT_ROOT / "data" / "maps" / "md2" / "benchmark" / "portal_pairs.json"
-    )
 
     def __init__(
-            self,
-            map_path: str | Path,
-            *,
-            rules_path: str | Path | None = None,
-            portal_pairs_path: str | Path | None = None,
-            portal_pairs: Iterable[tuple[Coord, Coord]] | None = None,
+        self,
+        map_path: str | Path,
+        *,
+        rules_path: str | Path | None = None,
+        portal_pairs_path: str | Path | None = None,
+        portal_pairs: Iterable[tuple[Coord, Coord]] | None = None,
+        conventions: Conventions = DEFAULT_CONVENTIONS,
     ) -> None:
         self.map_path = Path(map_path).resolve()
+        self.conventions = conventions
         self.rules: GameRules = load_rules(rules_path)
         self.PLAYER_MAX_HP = int(self.rules.value("hero", "max_hp"))
         self._load_line_of_sight_rules()
         self.wizard_moves_without_los = bool(
             self.rules.value("monsters", "wizard", "moves_without_los")
         )
-        self._load_blueprint()
-        self.portal_links = self._load_portal_links(portal_pairs_path, portal_pairs)
-        self.exit_distances = self._compute_exit_distances()
-        self._exit_distance_span = max(self.exit_distances.values(), default=0)
-        # mianownik PE manhattan; teren jest niemutowalny, wiec liczymy raz
-        self._manhattan_span = max(
-            (
-                abs(row - self.exit[0]) + abs(column - self.exit[1])
-                for row in range(self.height)
-                for column in range(self.width)
-                if self.terrain[row][column] != WALL
-            ),
-            default=0,
+        rows, map_pairs = read_map(map_path, portal_pairs_path)
+        self._load_map(rows)
+        self.portal_links = self._load_portal_links(
+            map_pairs if portal_pairs is None else portal_pairs
         )
-        # mianownik PE manhattan; teren jest niemutowalny, wiec liczymy raz
+
+        through_portals = conventions.pe_portals == "on"
+        self.exit_distances = self.distances_to_exit(through_portals=through_portals)
+        self._exit_distance_span = max(self.exit_distances.values(), default=0)
         self._manhattan_span = max(
-            (
-                abs(row - self.exit[0]) + abs(column - self.exit[1])
-                for row in range(self.height)
-                for column in range(self.width)
-                if self.terrain[row][column] != WALL
-            ),
+            (manhattan(cell, self.exit) for cell in self.passable_cells()),
             default=0,
         )
         self.reset()
 
-    def _load_blueprint(self) -> None:
-        try:
-            with self.map_path.open(encoding="utf-8") as handle:
-                rows = [line.rstrip("\r\n") for line in handle if line.strip()]
-        except OSError as exc:
-            raise ValueError(f"Cannot read map {self.map_path}: {exc}") from exc
+    # --- wczytywanie mapy ---
+
+    def _load_map(self, rows: list[str]) -> None:
         if not rows:
             raise ValueError("Map is empty")
         widths = {len(row) for row in rows}
@@ -162,68 +251,48 @@ class MiniDungeon:
         if unknown:
             raise ValueError(f"Map contains unknown symbols: {unknown}")
 
-        self.height, self.width = len(rows), len(rows[0])
-        terrain = [[EMPTY for _ in range(self.width)] for _ in range(self.height)]
+        self.height = len(rows)
+        self.width = len(rows[0])
         objects: dict[Coord, str] = {}
         npc_specs: list[tuple[str, Coord, int]] = []
         entrances: list[Coord] = []
-        exits: list[Coord] = []
-        order = 0
         for row, line in enumerate(rows):
             for column, symbol in enumerate(line):
                 position = (row, column)
-                if symbol == WALL:
-                    terrain[row][column] = WALL
-                elif symbol == ENTRANCE:
+                if symbol == ENTRANCE:
                     entrances.append(position)
                 elif symbol in OBJECT_BY_SYMBOL:
-                    object_kind = OBJECT_BY_SYMBOL[symbol]
-                    objects[position] = object_kind
-                    if object_kind == "exit":
-                        exits.append(position)
+                    objects[position] = OBJECT_BY_SYMBOL[symbol]
                 elif symbol in NPC_KIND_BY_SYMBOL:
-                    npc_specs.append((NPC_KIND_BY_SYMBOL[symbol], position, order))
-                    order += 1
+                    npc_specs.append((NPC_KIND_BY_SYMBOL[symbol], position, len(npc_specs)))
+        exits = [position for position, kind in objects.items() if kind == "exit"]
         if len(entrances) != 1 or len(exits) != 1:
             raise ValueError(f"Map needs one E and X; got E={len(entrances)}, X={len(exits)}")
 
-        self.terrain = tuple(tuple(row) for row in terrain)
-        self._object_template = objects
+        self.terrain = tuple(
+            tuple(WALL if symbol == WALL else EMPTY for symbol in line) for line in rows
+        )
+        self.entrance = entrances[0]
+        self.exit = exits[0]
+        self.initial_objects = objects
         self._npc_specs = tuple(npc_specs)
-        self.entrance, self.exit = entrances[0], exits[0]
-        self._initial_potions = sum(value == "potion" for value in objects.values())
-        self._initial_treasures = sum(value == "treasure" for value in objects.values())
-        self._initial_killable_monsters = sum(kind != "minitaur" for kind, _, _ in npc_specs)
-        self._initial_completion_objects = (
-            self._initial_potions + self._initial_treasures + self._initial_killable_monsters
+
+        kinds = list(objects.values())
+        self.initial_potions = kinds.count("potion")
+        self.initial_treasures = kinds.count("treasure")
+        self.initial_killable_monsters = sum(kind != "minitaur" for kind, _, _ in npc_specs)
+        self.initial_completion_objects = (
+            self.initial_potions + self.initial_treasures + self.initial_killable_monsters
         )
 
-    def _load_portal_links(
-            self,
-            portal_pairs_path: str | Path | None,
-            explicit_pairs: Iterable[tuple[Coord, Coord]] | None,
-    ) -> dict[Coord, Coord]:
+    def _load_portal_links(self, raw_pairs: Iterable[tuple[Coord, Coord]]) -> dict[Coord, Coord]:
+        pairs = [(tuple(first), tuple(second)) for first, second in raw_pairs]
+
         map_portals = {
-            position for position, kind in self._object_template.items() if kind == "portal"
+            position for position, kind in self.initial_objects.items() if kind == "portal"
         }
-        pairs: list[tuple[Coord, Coord]] = []
-        if explicit_pairs is not None:
-            pairs = [(tuple(first), tuple(second)) for first, second in explicit_pairs]
-        else:
-            metadata_path = (
-                Path(portal_pairs_path).resolve() if portal_pairs_path
-                else self.DEFAULT_PORTAL_PAIRS_PATH
-            )
-            if metadata_path.exists():
-                try:
-                    with metadata_path.open(encoding="utf-8") as handle:
-                        data = json.load(handle)
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise ValueError(f"Cannot read portal metadata: {exc}") from exc
-                raw_pairs = data.get("maps", {}).get(self.map_path.stem, [])
-                pairs = [(tuple(pair[0]), tuple(pair[1])) for pair in raw_pairs if len(pair) == 2]
         paired_positions = {position for pair in pairs for position in pair}
-        if paired_positions != map_portals and (paired_positions or map_portals):
+        if paired_positions != map_portals:
             raise ValueError(
                 f"Portal metadata {sorted(paired_positions)} != map {sorted(map_portals)}"
             )
@@ -231,17 +300,37 @@ class MiniDungeon:
         for first, second in pairs:
             if first == second or first in links or second in links:
                 raise ValueError("Every portal endpoint must occur in exactly one pair")
-            # portal dziala w obie strony
-            links[first], links[second] = second, first
+            links[first] = second
+            links[second] = first
         return links
 
+    def _load_line_of_sight_rules(self) -> None:
+        """Geometria LOS nie jest zdefiniowana w publikacjach (docs/rules/decisions.md)."""
+
+        self.los_geometry = str(self.rules.value("line_of_sight", "geometry"))
+        self.los_distance_metric = str(self.rules.value("line_of_sight", "distance_metric"))
+        for value, allowed, name in (
+            (self.los_geometry, LOS_GEOMETRIES, "geometry"),
+            (self.los_distance_metric, LOS_DISTANCE_METRICS, "distance_metric"),
+        ):
+            if value not in allowed:
+                raise ValueError(
+                    f"Unknown line_of_sight.{name}: {value!r}; expected one of {sorted(allowed)}"
+                )
+
+    # --- stan ---
+
     def reset(self) -> dict[str, object]:
-        self.objects = dict(self._object_template)
+        self.objects = dict(self.initial_objects)
         self.npcs: dict[int, NPC] = {}
         for npc_id, (kind, position, initial_order) in enumerate(self._npc_specs):
             definition = self.rules.value("monsters", kind)
-            power = int(definition["initial_power"]) if kind == "blob" else 1
-            hp = power if kind == "blob" else definition["hp"]
+            if kind == "blob":
+                power = int(definition["initial_power"])
+                hp = power
+            else:
+                power = 1
+                hp = definition["hp"]
             self.npcs[npc_id] = NPC(npc_id, kind, position, initial_order, hp, power)
         self.hero_position = self.entrance
         self.hero_hp = int(self.rules.value("hero", "start_hp"))
@@ -250,11 +339,10 @@ class MiniDungeon:
         self.metrics = Metrics()
         self.done = False
         self.outcome: str | None = None
-        self.last_events: list[dict[str, object]] = []
+        self.last_events: list[Event] = []
         return self.state()
 
     def clone(self) -> MiniDungeon:
-        # teren, reguly, portale i dystanse sa niemutowalne - klony je wspoldziela
         other = object.__new__(MiniDungeon)
         other.__dict__.update(self.__dict__)
         other.objects = dict(self.objects)
@@ -263,223 +351,305 @@ class MiniDungeon:
         other.last_events = list(self.last_events)
         return other
 
+    def _npcs_in_turn_order(self) -> list[NPC]:
+        return sorted(self.npcs.values(), key=lambda npc: npc.initial_order)
+
     def state(self) -> dict[str, object]:
         npc_state = [
             {
-                "id": npc.npc_id, "kind": npc.kind, "position": npc.position,
-                "hp": npc.hp, "power": npc.power,
+                "id": npc.npc_id,
+                "kind": npc.kind,
+                "position": npc.position,
+                "hp": npc.hp,
+                "power": npc.power,
                 "stunned_actions": npc.stunned_actions,
                 "initial_order": npc.initial_order,
             }
-            for npc in sorted(self.npcs.values(), key=lambda value: value.initial_order)
+            for npc in self._npcs_in_turn_order()
         ]
         return {
             "hp": self.hero_hp,
             "hero_position": self.hero_position,
             "javelin_held": self.javelin_held,
             "javelin_position": self.javelin_position,
-            "npcs": npc_state, "objects": tuple(sorted(self.objects.items())),
-            "done": self.done, "outcome": self.outcome,
+            "npcs": npc_state,
+            "objects": tuple(sorted(self.objects.items())),
+            "done": self.done,
+            "outcome": self.outcome,
             "metrics": self.metric_values(),
         }
 
     def state_key(self) -> tuple[object, ...]:
         npc_key = tuple(
             (npc.npc_id, npc.kind, npc.position, npc.hp, npc.power, npc.stunned_actions, npc.fancy)
-            for npc in sorted(self.npcs.values(), key=lambda value: value.npc_id)
+            for npc in sorted(self.npcs.values(), key=lambda npc: npc.npc_id)
         )
         return (
-            self.hero_position, self.hero_hp, self.javelin_held,
-            self.javelin_position, tuple(sorted(self.objects.items())), npc_key,
-            tuple(asdict(self.metrics).values()), self.done, self.outcome,
+            self.hero_position,
+            self.hero_hp,
+            self.javelin_held,
+            self.javelin_position,
+            tuple(sorted(self.objects.items())),
+            npc_key,
+            tuple(asdict(self.metrics).values()),
+            self.done,
+            self.outcome,
         )
 
+    @property
+    def won(self) -> bool:
+        return self.metrics.reached_exit
+
+    # --- metryki ---
+
     def metric_values(self) -> dict[str, int | float | bool]:
-        values: dict[str, int | float | bool] = self.metrics.as_dict()
-        values.update({
-            "health_left": self.hero_hp,
-            "proximity_to_exit": self.proximity_to_exit(),
-            "potion_ratio": self._ratio(self.metrics.potions_drunk, self._initial_potions),
-            "treasure_ratio": self._ratio(self.metrics.treasures_opened, self._initial_treasures),
-            "monster_ratio": self._ratio(
-                self.metrics.monsters_slain, self._initial_killable_monsters
-            ),
-            "interactive_ratio": self._ratio(
-                self.metrics.potions_drunk + self.metrics.treasures_opened
-                + self.metrics.monsters_slain,
-                self._initial_completion_objects,
-            ),
-            "interactive_non_monster_ratio": self._ratio(
-                self.metrics.potions_drunk + self.metrics.treasures_opened,
-                self._initial_potions + self._initial_treasures,
-            ),
-        })
+        metrics = self.metrics
+        values: dict[str, int | float | bool] = metrics.as_dict()
+        values["health_left"] = self.hero_hp
+        values["proximity_to_exit"] = self._utility_proximity()
+        values["potion_ratio"] = _ratio(metrics.potions_drunk, self.initial_potions)
+        values["treasure_ratio"] = _ratio(metrics.treasures_opened, self.initial_treasures)
+        values["monster_ratio"] = _ratio(metrics.monsters_slain, self.initial_killable_monsters)
+        if self.conventions.ic_mode == "mean3":
+            values["interactive_ratio"] = (
+                values["monster_ratio"] + values["potion_ratio"] + values["treasure_ratio"]
+            ) / 3.0
+        else:
+            values["interactive_ratio"] = _ratio(
+                metrics.potions_drunk + metrics.treasures_opened + metrics.monsters_slain,
+                self.initial_completion_objects,
+            )
+        values["interactive_non_monster_ratio"] = _ratio(
+            metrics.potions_drunk + metrics.treasures_opened,
+            self.initial_potions + self.initial_treasures,
+        )
         return values
 
-    @staticmethod
-    def _ratio(numerator: int, denominator: int) -> float:
-        return numerator / denominator if denominator else 0.0
+    def _utility_proximity(self) -> float:
+        if self.conventions.utility_pe == "normalized":
+            return self.normalized_proximity_to_exit()
+        if self.conventions.utility_pe == "manhattan":
+            return self.manhattan_proximity_to_exit()
+        return self.proximity_to_exit()
 
     def proximity_to_exit(self) -> float:
-        """PE = 0 na kaflu wyjscia, -1 wszedzie indziej."""
+        """PE binarne: 0 na kaflu wyjscia, -1 wszedzie indziej."""
 
         return 0.0 if self.hero_position == self.exit else -1.0
 
     def normalized_proximity_to_exit(self) -> float:
-        """PE ciagle w [0, 1]: 1 na wyjsciu, 0 na najdalszym kaflu (dlugosc sciezki).
+        """PE w [0, 1] z dlugosci sciezki: 1 na wyjsciu, 0 na najdalszym kaflu.
 
-        Konwencja z kodu autorow (`SimUtilityCalculator`); portale maja koszt 0.
+        Konwencja z kodu autorow (`SimUtilityCalculator`).
         """
 
         distance = self.exit_distances.get(self.hero_position)
-        if distance is None:  # kafel odciety od wyjscia - najgorsza wartosc
+        if distance is None:
             return 0.0
         if not self._exit_distance_span:
             return 1.0
         return 1.0 - distance / self._exit_distance_span
 
     def manhattan_proximity_to_exit(self) -> float:
-        """PE ciagle w [0, 1] z dystansu manhattan, bez wiedzy o scianach."""
+        """PE w [0, 1] z dystansu manhattan, bez wiedzy o scianach."""
 
         if not self._manhattan_span:
             return 1.0
-        row, column = self.hero_position
-        distance = abs(row - self.exit[0]) + abs(column - self.exit[1])
-        return 1.0 - distance / self._manhattan_span
+        return 1.0 - manhattan(self.hero_position, self.exit) / self._manhattan_span
 
     def graded_proximity_to_exit(self) -> float:
-        """PE ciagle w [-1, 0]; wariant kontrolny, na [-1, 0] eq. 6 jest niemonotoniczne."""
+        """PE w [-1, 0]; wariant kontrolny, na tym przedziale eq. 6 jest niemonotoniczne."""
 
         distance = self.exit_distances.get(self.hero_position)
-        if distance is None:  # kafel odciety od wyjscia
+        if distance is None:
             return -1.0
         if not self._exit_distance_span:
             return 0.0
         return -distance / self._exit_distance_span
 
-    def _compute_exit_distances(self) -> dict[Coord, int]:
-        """BFS 0-1 od wyjscia; portale to krawedzie o koszcie 0 (teleport w tej samej turze)."""
+    def distances_to_exit(self, *, through_portals: bool) -> dict[Coord, int]:
+        """BFS od wyjscia; portal to krawedz o koszcie 0 (teleport w tej samej turze)."""
 
         distances: dict[Coord, int] = {self.exit: 0}
         queue: deque[Coord] = deque([self.exit])
         while queue:
             position = queue.popleft()
-            linked = self.portal_links.get(position)
+            linked = self.portal_links.get(position) if through_portals else None
             if linked is not None and linked not in distances:
                 distances[linked] = distances[position]
                 queue.appendleft(linked)
-            for token in DIRECTION_DELTA:
-                neighbour = self._offset(position, token)
-                if neighbour in distances or not self._is_passable(neighbour):
+            for direction in DIRECTION_DELTA:
+                neighbour = offset(position, direction)
+                if neighbour in distances or not self.is_passable(neighbour):
                     continue
                 distances[neighbour] = distances[position] + 1
                 queue.append(neighbour)
         return distances
 
+    # --- tura bohatera ---
+
     def legal_actions(self) -> tuple[Action, ...]:
         if self.done:
             return ()
-        actions: list[Action] = []
-        for token in self.rules.value("movement", "directions"):
-            if self._is_passable(self._offset(self.hero_position, token)):
-                actions.append(Action.move(token))
+        actions = [
+            Action.move(direction)
+            for direction in self.rules.value("movement", "directions")
+            if self.is_passable(offset(self.hero_position, direction))
+        ]
         if self.javelin_held:
-            for npc in sorted(self.npcs.values(), key=lambda value: value.npc_id):
+            for npc in sorted(self.npcs.values(), key=lambda npc: npc.npc_id):
                 if self.has_line_of_sight(self.hero_position, npc.position):
                     actions.append(Action.throw(npc.npc_id))
         return tuple(actions)
 
     def step(self, action: Action | str) -> tuple[dict[str, object], dict[str, object]]:
-        """Apply one Hero action followed by all deterministic NPC responses."""
+        """Ruch bohatera, a po nim tura wszystkich potworow."""
 
         if self.done:
             return self.state(), {"event": "already_done", "events": []}
-        normalized = self._normalize_action(action)
-        if normalized not in self.legal_actions():
-            raise ValueError(f"Illegal action in current state: {normalized}")
+        if not isinstance(action, Action):
+            action = Action.move(action)
+        if action not in self.legal_actions():
+            raise ValueError(f"Illegal action in current state: {action}")
+
         self.metrics.turns_taken += 1
-        if normalized.kind == "move":
+        if action.kind == "move":
             self.metrics.steps_taken += 1
-            events = self._move_hero(normalized.direction or "")
+            events = self._move_hero(action.direction or "")
         else:
-            events = self._throw_javelin(normalized.target_id)
-        hero_event = events[0]["type"] if events else normalized.kind
+            events = self._throw_javelin(action.target_id)
+        hero_event = events[0]["type"] if events else action.kind
         if not self.done:
             events.extend(self._run_npc_turn())
         self.last_events = events
-        return self.state(), {"event": hero_event, "action": str(normalized), "events": events}
+        return self.state(), {"event": hero_event, "action": str(action), "events": events}
 
-    @staticmethod
-    def _normalize_action(action: Action | str) -> Action:
-        return action if isinstance(action, Action) else Action.move(action)
-
-    def _move_hero(self, direction: str) -> list[dict[str, object]]:
-        target = self._offset(self.hero_position, direction)
+    def _move_hero(self, direction: str) -> list[Event]:
         origin = self.hero_position
+        target = offset(origin, direction)
         occupant = self._npc_at(target)
-        events: list[dict[str, object]] = []
+        events: list[Event] = []
         if occupant is None:
             self.hero_position = target
             events.append({"type": "move", "actor": "hero", "from": origin, "to": target})
-        elif occupant.kind == "minitaur" and occupant.stunned_actions > 0:
+        elif _is_stunned_minitaur(occupant):
             self.hero_position = target
             events.append({
-                "type": "pass_stunned_minitaur", "actor": "hero",
-                "target_id": occupant.npc_id, "from": origin, "to": target,
+                "type": "pass_stunned_minitaur",
+                "actor": "hero",
+                "target_id": occupant.npc_id,
+                "from": origin,
+                "to": target,
             })
         else:
-            events.extend(self._resolve_hero_npc_collision(occupant))
-            occupant_after = self.npcs.get(occupant.npc_id)
-            may_enter = occupant_after is None or (
-                    occupant_after.kind == "minitaur" and occupant_after.stunned_actions > 0
-            )
-            if not self.done and may_enter:
+            events.extend(self._collide_with_hero(occupant, {
+                "type": "collision",
+                "mover": "hero",
+                "target_id": occupant.npc_id,
+                "target_kind": occupant.kind,
+            }))
+            survivor = self.npcs.get(occupant.npc_id)
+            if not self.done and (survivor is None or _is_stunned_minitaur(survivor)):
                 self.hero_position = target
+
         if self.hero_position != origin and not self.done:
             self._pickup_javelin(events)
-            events.extend(self._apply_hero_object())
+            events.extend(self._apply_object_to_hero())
         return events
 
-    def _throw_javelin(self, target_id: int | None) -> list[dict[str, object]]:
+    def _throw_javelin(self, target_id: int | None) -> list[Event]:
         if target_id is None or target_id not in self.npcs:
             raise ValueError("Javelin action requires a living target")
         target = self.npcs[target_id]
         self.javelin_held = False
         self.javelin_position = target.position
         self.metrics.javelins_thrown += 1
-        events = [{
-            "type": "javelin_throw", "actor": "hero",
-            "target_id": target_id, "to": target.position,
+        events: list[Event] = [{
+            "type": "javelin_throw",
+            "actor": "hero",
+            "target_id": target_id,
+            "to": target.position,
         }]
-        events.extend(self._damage_npc(
-            target_id, int(self.rules.value("javelin", "damage")),
-            source="javelin", hero_credit=True,
-        ))
+        damage = int(self.rules.value("javelin", "damage"))
+        events.extend(self._damage_npc(target_id, damage, source="javelin", hero_credit=True))
         return events
 
-    def _resolve_hero_npc_collision(self, npc: NPC) -> list[dict[str, object]]:
-        hero_damage = self._npc_collision_damage(npc)
-        events: list[dict[str, object]] = [{
-            "type": "collision", "mover": "hero",
-            "target_id": npc.npc_id, "target_kind": npc.kind,
-        }]
-        events.extend(self._damage_npc(
-            npc.npc_id, int(self.rules.value("hero", "collision_damage")),
-            source="hero_collision", hero_credit=True,
-        ))
-        events.extend(self._damage_hero(
-            hero_damage, source=f"collision:{npc.kind}",
-        ))
+    def _pickup_javelin(self, events: list[Event]) -> None:
+        if not self.javelin_held and self.javelin_position == self.hero_position:
+            self.javelin_held = True
+            self.javelin_position = None
+            events.append({"type": "javelin_pickup", "actor": "hero"})
+
+    def _apply_object_to_hero(self) -> list[Event]:
+        position = self.hero_position
+        kind = self.objects.get(position)
+        if kind == "potion":
+            old_hp = self.hero_hp
+            heal = int(self.rules.value("objects", "potion", "heal"))
+            self.hero_hp = min(self.PLAYER_MAX_HP, self.hero_hp + heal)
+            del self.objects[position]
+            self.metrics.potions_drunk += 1
+            return [{"type": "potion", "healed": self.hero_hp - old_hp, "hp": self.hero_hp}]
+        if kind == "treasure":
+            del self.objects[position]
+            self.metrics.treasures_opened += 1
+            return [{"type": "treasure"}]
+        if kind == "trap":
+            self.metrics.traps_sprung += 1
+            damage = int(self.rules.value("objects", "trap", "damage"))
+            return [{"type": "trap", "actor": "hero"}, *self._damage_hero(damage, source="trap")]
+        if kind == "portal":
+            return self._teleport_hero()
+        if kind == "exit":
+            self.metrics.reached_exit = True
+            self.done = True
+            self.outcome = "exit"
+            return [{"type": "exit", "actor": "hero"}]
+        return []
+
+    def _teleport_hero(self) -> list[Event]:
+        origin = self.hero_position
+        destination = self.portal_links.get(origin)
+        if destination is None:
+            raise RuntimeError(f"Unpaired portal at {origin}")
+        if self._npc_at(destination) is not None:
+            return [{"type": "portal_blocked", "actor": "hero", "from": origin, "to": destination}]
+        self.hero_position = destination
+        self.metrics.teleports_used += 1
+        events: list[Event] = [
+            {"type": "teleport", "actor": "hero", "from": origin, "to": destination}
+        ]
+        self._pickup_javelin(events)
         return events
 
-    def _damage_hero(self, amount: int, *, source: str) -> list[dict[str, object]]:
+    # --- obrazenia ---
+
+    def _collide_with_hero(self, npc: NPC, collision_event: Event) -> list[Event]:
+        """Zderzenie bohatera z potworem - niewazne, kto wszedl na kogo."""
+
+        hero_damage = self._collision_damage(npc)
+        events = [collision_event]
+        events.extend(self._damage_npc(
+            npc.npc_id,
+            int(self.rules.value("hero", "collision_damage")),
+            source="hero_collision",
+            hero_credit=True,
+        ))
+        events.extend(self._damage_hero(hero_damage, source=f"collision:{npc.kind}"))
+        return events
+
+    def _collision_damage(self, npc: NPC) -> int:
+        if npc.kind == "blob":
+            return npc.power
+        return int(self.rules.value("monsters", npc.kind, "collision_damage"))
+
+    def _damage_hero(self, amount: int, *, source: str) -> list[Event]:
         if amount <= 0 or self.done:
             return []
         self.hero_hp -= amount
-        events: list[dict[str, object]] = [{
-            "type": "hero_damaged", "amount": amount,
-            "source": source, "hp": self.hero_hp,
-        }]
+        events: list[Event] = [
+            {"type": "hero_damaged", "amount": amount, "source": source, "hp": self.hero_hp}
+        ]
         if self.hero_hp <= 0:
             self.hero_hp = 0
             self.metrics.died = True
@@ -489,119 +659,69 @@ class MiniDungeon:
         return events
 
     def _damage_npc(
-            self,
-            npc_id: int,
-            amount: int,
-            *,
-            source: str,
-            hero_credit: bool,
-    ) -> list[dict[str, object]]:
+        self, npc_id: int, amount: int, *, source: str, hero_credit: bool,
+    ) -> list[Event]:
         npc = self.npcs.get(npc_id)
         if npc is None or amount <= 0:
             return []
-        events: list[dict[str, object]] = []
-        # minitaur nie ginie, tylko jest ogluszany
+
         if npc.kind == "minitaur":
+            # minitaura nie da sie zabic, tylko ogluszyc
             was_active = npc.stunned_actions == 0
             npc.stunned_actions = int(self.rules.value("monsters", "minitaur", "stun_actions"))
             if was_active:
                 self.metrics.minitaur_knockouts += 1
             return [{
-                "type": "minitaur_knockout", "target_id": npc_id,
-                "stunned_actions": npc.stunned_actions, "source": source,
+                "type": "minitaur_knockout",
+                "target_id": npc_id,
+                "stunned_actions": npc.stunned_actions,
+                "source": source,
             }]
-        # blob zamiast HP traci poziom mocy
+
+        events: list[Event] = []
         if npc.kind == "blob":
+            # blob traci jeden poziom mocy niezaleznie od sily ciosu
             if npc.power <= 1:
                 npc.hp = 0
             else:
                 npc.power -= 1
                 npc.hp = npc.power
                 events.append({
-                    "type": "blob_power_lost", "target_id": npc_id,
-                    "power": npc.power, "source": source,
+                    "type": "blob_power_lost",
+                    "target_id": npc_id,
+                    "power": npc.power,
+                    "source": source,
                 })
         else:
             assert npc.hp is not None
             npc.hp -= amount
+
         if npc.hp is not None and npc.hp <= 0:
-            kind = npc.kind
             del self.npcs[npc_id]
             if hero_credit:
                 self.metrics.monsters_slain += 1
             events.append({
-                "type": "monster_slain", "target_id": npc_id,
-                "target_kind": kind, "source": source,
+                "type": "monster_slain",
+                "target_id": npc_id,
+                "target_kind": npc.kind,
+                "source": source,
                 "hero_credit": hero_credit,
             })
         else:
             events.append({
-                "type": "npc_damaged", "target_id": npc_id,
-                "amount": amount, "source": source, "hp": npc.hp,
+                "type": "npc_damaged",
+                "target_id": npc_id,
+                "amount": amount,
+                "source": source,
+                "hp": npc.hp,
             })
         return events
 
-    def _apply_hero_object(self) -> list[dict[str, object]]:
-        object_kind = self.objects.get(self.hero_position)
-        events: list[dict[str, object]] = []
-        if object_kind == "potion":
-            old_hp = self.hero_hp
-            self.hero_hp = min(
-                self.PLAYER_MAX_HP,
-                self.hero_hp + int(self.rules.value("objects", "potion", "heal")),
-            )
-            del self.objects[self.hero_position]
-            self.metrics.potions_drunk += 1
-            events.append({"type": "potion", "healed": self.hero_hp - old_hp, "hp": self.hero_hp})
-        elif object_kind == "treasure":
-            del self.objects[self.hero_position]
-            self.metrics.treasures_opened += 1
-            events.append({"type": "treasure"})
-        elif object_kind == "trap":
-            self.metrics.traps_sprung += 1
-            events.append({"type": "trap", "actor": "hero"})
-            events.extend(self._damage_hero(
-                int(self.rules.value("objects", "trap", "damage")), source="trap",
-            ))
-        elif object_kind == "portal":
-            events.extend(self._teleport_hero())
-        elif object_kind == "exit":
-            self.metrics.reached_exit = True
-            self.done = True
-            self.outcome = "exit"
-            events.append({"type": "exit", "actor": "hero"})
-        return events
+    # --- tura potworow ---
 
-    def _pickup_javelin(self, events: list[dict[str, object]]) -> None:
-        if not self.javelin_held and self.javelin_position == self.hero_position:
-            self.javelin_held = True
-            self.javelin_position = None
-            events.append({"type": "javelin_pickup", "actor": "hero"})
-
-    def _teleport_hero(self) -> list[dict[str, object]]:
-        destination = self.portal_links.get(self.hero_position)
-        if destination is None:
-            raise RuntimeError(f"Unpaired portal at {self.hero_position}")
-        if self._npc_at(destination) is not None:
-            return [{
-                "type": "portal_blocked", "actor": "hero",
-                "from": self.hero_position, "to": destination,
-            }]
-        origin = self.hero_position
-        self.hero_position = destination
-        self.metrics.teleports_used += 1
-        events: list[dict[str, object]] = [{
-            "type": "teleport", "actor": "hero", "from": origin, "to": destination,
-        }]
-        self._pickup_javelin(events)
-        return events
-
-    def _run_npc_turn(self) -> list[dict[str, object]]:
-        events: list[dict[str, object]] = []
-        turn_ids = [
-            npc.npc_id for npc in sorted(self.npcs.values(), key=lambda value: value.initial_order)
-        ]
-        for npc_id in turn_ids:
+    def _run_npc_turn(self) -> list[Event]:
+        events: list[Event] = []
+        for npc_id in [npc.npc_id for npc in self._npcs_in_turn_order()]:
             if self.done:
                 break
             npc = self.npcs.get(npc_id)
@@ -610,15 +730,15 @@ class MiniDungeon:
             if npc.stunned_actions > 0:
                 npc.stunned_actions -= 1
                 events.append({
-                    "type": "stunned_skip", "actor_id": npc_id,
+                    "type": "stunned_skip",
+                    "actor_id": npc_id,
                     "remaining": npc.stunned_actions,
                 })
                 continue
-            events.extend(self._act_npc(npc_id))
+            events.extend(self._act_npc(npc))
         return events
 
-    def _act_npc(self, npc_id: int) -> list[dict[str, object]]:
-        npc = self.npcs[npc_id]
+    def _act_npc(self, npc: NPC) -> list[Event]:
         if npc.kind == "goblin":
             return self._act_goblin(npc)
         if npc.kind == "wizard":
@@ -631,195 +751,161 @@ class MiniDungeon:
             return self._act_minitaur(npc)
         raise RuntimeError(f"Unsupported NPC kind: {npc.kind}")
 
-    def _act_goblin(self, npc: NPC) -> list[dict[str, object]]:
+    def _act_goblin(self, npc: NPC) -> list[Event]:
         if not self.has_line_of_sight(npc.position, self.hero_position):
-            return [{"type": "npc_stay", "actor_id": npc.npc_id, "reason": "no_los"}]
-        next_position = self._next_step_bfs(npc.position, self.hero_position, npc.npc_id)
-        return self._move_npc_or_stay(npc, next_position, reason="no_path")
+            return [_stay(npc, "no_los")]
+        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, self.hero_position))
 
-    def _act_wizard(self, npc: NPC) -> list[dict[str, object]]:
-        # MCTS sekcja IV: czar w LOS do 5 kafli, podejscie w LOS powyzej; bez LOS brak akcji
-        # (opis MD2 tego warunku nie ma - patrz `wizard_without_los`)
+    def _act_wizard(self, npc: NPC) -> list[Event]:
+        # Sekcja IV artykulu MCTS: czar w LOS do 5 kafli, dalej w LOS podejscie,
+        # bez LOS stoi (opis MD2 tego warunku nie ma - patrz `moves_without_los`).
         if self.has_line_of_sight(npc.position, self.hero_position):
-            distance = self.sight_distance(npc.position, self.hero_position)
             attack_range = int(self.rules.value("monsters", "wizard", "ranged_range"))
-            if distance <= attack_range:
+            if self.sight_distance(npc.position, self.hero_position) <= attack_range:
                 damage = int(self.rules.value("monsters", "wizard", "ranged_damage"))
-                events = [{"type": "wizard_spell", "actor_id": npc.npc_id, "damage": damage}]
+                events: list[Event] = [
+                    {"type": "wizard_spell", "actor_id": npc.npc_id, "damage": damage}
+                ]
                 events.extend(self._damage_hero(damage, source="wizard_spell"))
                 return events
         elif not self.wizard_moves_without_los:
-            return [{"type": "npc_stay", "actor_id": npc.npc_id, "reason": "no_los"}]
-        next_position = self._next_step_bfs(npc.position, self.hero_position, npc.npc_id)
-        return self._move_npc_or_stay(npc, next_position, reason="no_path")
+            return [_stay(npc, "no_los")]
+        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, self.hero_position))
 
-    def _act_target_seeker(self, npc: NPC, *, preferred_object: str) -> list[dict[str, object]]:
+    def _act_target_seeker(self, npc: NPC, *, preferred_object: str) -> list[Event]:
+        """Blob i ogr ida do najblizszego widocznego celu: bohatera albo ulubionego obiektu.
+
+        Remis dystansu wygrywa obiekt, potem nizszy wiersz i kolumna.
+        """
+
         candidates: list[tuple[int, int, int, int, Coord]] = []
         if self.has_line_of_sight(npc.position, self.hero_position):
             distance = self.sight_distance(npc.position, self.hero_position)
             row, column = self.hero_position
             candidates.append((distance, 1, row, column, self.hero_position))
-        for position, object_kind in self.objects.items():
-            if object_kind == preferred_object and self.has_line_of_sight(npc.position, position):
+        for position, kind in self.objects.items():
+            if kind == preferred_object and self.has_line_of_sight(npc.position, position):
                 distance = self.sight_distance(npc.position, position)
                 candidates.append((distance, 0, position[0], position[1], position))
         if not candidates:
-            return [{"type": "npc_stay", "actor_id": npc.npc_id, "reason": "no_target"}]
+            return [_stay(npc, "no_target")]
         target = min(candidates)[-1]
-        next_position = self._next_step_bfs(npc.position, target, npc.npc_id)
-        return self._move_npc_or_stay(npc, next_position, reason="no_path")
+        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, target))
 
-    def _act_minitaur(self, npc: NPC) -> list[dict[str, object]]:
+    def _act_minitaur(self, npc: NPC) -> list[Event]:
         if npc.position == self.hero_position:
-            return self._resolve_npc_hero_collision(npc)
-        next_position = self._next_step_astar(npc.position, self.hero_position)
-        return self._move_npc_or_stay(npc, next_position, reason="no_path")
+            return self._collide_with_hero(npc, _npc_hits_hero_event(npc))
+        return self._move_npc_or_stay(npc, self._next_step_astar(npc.position, self.hero_position))
 
-    def _move_npc_or_stay(
-            self, npc: NPC, next_position: Coord | None, *, reason: str,
-    ) -> list[dict[str, object]]:
+    def _move_npc_or_stay(self, npc: NPC, next_position: Coord | None) -> list[Event]:
         if next_position is None or next_position == npc.position:
-            return [{"type": "npc_stay", "actor_id": npc.npc_id, "reason": reason}]
-        return self._move_npc(npc.npc_id, next_position)
-
-    def _move_npc(self, npc_id: int, destination: Coord) -> list[dict[str, object]]:
-        npc = self.npcs.get(npc_id)
-        if npc is None:
-            return []
-        if destination == self.hero_position:
-            return self._resolve_npc_hero_collision(npc)
-        occupant = self._npc_at(destination, exclude_id=npc_id)
+            return [_stay(npc, "no_path")]
+        if next_position == self.hero_position:
+            return self._collide_with_hero(npc, _npc_hits_hero_event(npc))
+        occupant = self._npc_at(next_position, exclude_id=npc.npc_id)
         if occupant is not None:
             if npc.kind == occupant.kind == "blob":
                 return self._merge_blobs(npc, occupant)
-            return self._resolve_npc_npc_collision(npc, occupant)
+            return self._collide_npcs(npc, occupant)
         origin = npc.position
-        npc.position = destination
-        events = [{
-            "type": "npc_move", "actor_id": npc_id, "actor_kind": npc.kind,
-            "from": origin, "to": destination,
+        npc.position = next_position
+        events: list[Event] = [{
+            "type": "npc_move",
+            "actor_id": npc.npc_id,
+            "actor_kind": npc.kind,
+            "from": origin,
+            "to": next_position,
         }]
-        events.extend(self._apply_npc_object(npc_id))
+        events.extend(self._apply_object_to_npc(npc.npc_id))
         return events
 
-    def _resolve_npc_hero_collision(self, npc: NPC) -> list[dict[str, object]]:
-        hero_damage = self._npc_collision_damage(npc)
-        events: list[dict[str, object]] = [{
-            "type": "collision", "mover": npc.npc_id,
-            "target": "hero", "target_kind": "hero",
-        }]
-        events.extend(self._damage_npc(
-            npc.npc_id, int(self.rules.value("hero", "collision_damage")),
-            source="hero_collision", hero_credit=True,
-        ))
-        events.extend(self._damage_hero(
-            hero_damage, source=f"collision:{npc.kind}",
-        ))
-        return events
-
-    def _resolve_npc_npc_collision(self, mover: NPC, occupant: NPC) -> list[dict[str, object]]:
+    def _collide_npcs(self, mover: NPC, occupant: NPC) -> list[Event]:
         destination = occupant.position
-        mover_damage = self._npc_collision_damage(mover)
-        occupant_damage = self._npc_collision_damage(occupant)
-        events: list[dict[str, object]] = [{
-            "type": "npc_collision", "mover_id": mover.npc_id,
+        mover_damage = self._collision_damage(mover)
+        occupant_damage = self._collision_damage(occupant)
+        events: list[Event] = [{
+            "type": "npc_collision",
+            "mover_id": mover.npc_id,
             "occupant_id": occupant.npc_id,
         }]
         events.extend(self._damage_npc(
-            occupant.npc_id, mover_damage,
-            source=f"collision:{mover.kind}", hero_credit=False,
+            occupant.npc_id, mover_damage, source=f"collision:{mover.kind}", hero_credit=False,
         ))
         events.extend(self._damage_npc(
-            mover.npc_id, occupant_damage,
-            source=f"collision:{occupant.kind}", hero_credit=False,
+            mover.npc_id, occupant_damage, source=f"collision:{occupant.kind}", hero_credit=False,
         ))
-        mover_after = self.npcs.get(mover.npc_id)
-        if mover_after is not None and occupant.npc_id not in self.npcs:
-            mover_after.position = destination
-            events.extend(self._apply_npc_object(mover_after.npc_id))
+        mover_alive = mover.npc_id in self.npcs
+        if mover_alive and occupant.npc_id not in self.npcs:
+            mover.position = destination
+            events.extend(self._apply_object_to_npc(mover.npc_id))
         return events
 
-    def _merge_blobs(self, first: NPC, second: NPC) -> list[dict[str, object]]:
+    def _merge_blobs(self, first: NPC, second: NPC) -> list[Event]:
         destination = second.position
         # zostaje blob, ktory byl wczesniej na mapie
-        survivor, removed = (
-            (first, second) if first.initial_order <= second.initial_order else (second, first)
-        )
+        if first.initial_order <= second.initial_order:
+            survivor, removed = first, second
+        else:
+            survivor, removed = second, first
         max_power = int(self.rules.value("monsters", "blob", "max_power"))
         survivor.power = min(max_power, first.power + second.power)
         survivor.hp = survivor.power
         survivor.position = destination
         self.npcs.pop(removed.npc_id, None)
         return [{
-            "type": "blob_merge", "survivor_id": survivor.npc_id,
-            "removed_id": removed.npc_id, "power": survivor.power,
+            "type": "blob_merge",
+            "survivor_id": survivor.npc_id,
+            "removed_id": removed.npc_id,
+            "power": survivor.power,
             "position": destination,
         }]
 
-    def _apply_npc_object(self, npc_id: int) -> list[dict[str, object]]:
+    def _apply_object_to_npc(self, npc_id: int) -> list[Event]:
         npc = self.npcs.get(npc_id)
         if npc is None:
             return []
-        object_kind = self.objects.get(npc.position)
-        events: list[dict[str, object]] = []
-        if object_kind == "potion" and npc.kind == "blob":
+        kind = self.objects.get(npc.position)
+        if kind == "potion" and npc.kind == "blob":
             del self.objects[npc.position]
-            events.append({"type": "potion_consumed_by_blob", "actor_id": npc_id})
-        elif object_kind == "treasure" and npc.kind == "ogre":
+            return [{"type": "potion_consumed_by_blob", "actor_id": npc_id}]
+        if kind == "treasure" and npc.kind == "ogre":
             del self.objects[npc.position]
             npc.fancy = True
-            events.append({"type": "treasure_consumed_by_ogre", "actor_id": npc_id})
-        elif object_kind == "trap":
-            events.append({"type": "trap", "actor_id": npc_id, "actor_kind": npc.kind})
-            events.extend(self._damage_npc(
-                npc_id, int(self.rules.value("objects", "trap", "damage")),
-                source="trap", hero_credit=False,
-            ))
-        elif object_kind == "portal":
-            events.extend(self._teleport_npc(npc_id))
-        return events
+            return [{"type": "treasure_consumed_by_ogre", "actor_id": npc_id}]
+        if kind == "trap":
+            damage = int(self.rules.value("objects", "trap", "damage"))
+            return [
+                {"type": "trap", "actor_id": npc_id, "actor_kind": npc.kind},
+                *self._damage_npc(npc_id, damage, source="trap", hero_credit=False),
+            ]
+        if kind == "portal":
+            return self._teleport_npc(npc)
+        return []
 
-    def _teleport_npc(self, npc_id: int) -> list[dict[str, object]]:
-        npc = self.npcs.get(npc_id)
-        if npc is None:
-            return []
-        destination = self.portal_links.get(npc.position)
+    def _teleport_npc(self, npc: NPC) -> list[Event]:
+        origin = npc.position
+        destination = self.portal_links.get(origin)
         if destination is None:
-            raise RuntimeError(f"Unpaired portal at {npc.position}")
+            raise RuntimeError(f"Unpaired portal at {origin}")
         if destination == self.hero_position or self._npc_at(destination) is not None:
             return [{
-                "type": "portal_blocked", "actor_id": npc_id,
-                "from": npc.position, "to": destination,
+                "type": "portal_blocked",
+                "actor_id": npc.npc_id,
+                "from": origin,
+                "to": destination,
             }]
-        origin = npc.position
         npc.position = destination
-        return [{"type": "teleport", "actor_id": npc_id, "from": origin, "to": destination}]
+        return [{"type": "teleport", "actor_id": npc.npc_id, "from": origin, "to": destination}]
 
-    def _npc_collision_damage(self, npc: NPC) -> int:
-        if npc.kind == "blob":
-            return npc.power
-        return int(self.rules.value("monsters", npc.kind, "collision_damage"))
-
-    def _load_line_of_sight_rules(self) -> None:
-        """Geometria LOS nie jest zdefiniowana w publikacjach (docs/rules/decisions.md)."""
-
-        self.los_geometry = str(self.rules.value("line_of_sight", "geometry"))
-        self.los_distance_metric = str(self.rules.value("line_of_sight", "distance_metric"))
-        for value, allowed, name in (
-                (self.los_geometry, LOS_GEOMETRIES, "geometry"),
-                (self.los_distance_metric, LOS_DISTANCE_METRICS, "distance_metric"),
-        ):
-            if value not in allowed:
-                raise ValueError(
-                    f"Unknown line_of_sight.{name}: {value!r}; expected one of {sorted(allowed)}"
-                )
+    # --- pole widzenia ---
 
     def has_line_of_sight(
-            self, start: Coord, end: Coord, *, max_distance: int | None = None,
+        self, start: Coord, end: Coord, *, max_distance: int | None = None,
     ) -> bool:
-        if start == end or not self._is_passable(end):
+        if start == end or not self.is_passable(end):
             return False
-        delta_row, delta_column = end[0] - start[0], end[1] - start[1]
+        delta_row = end[0] - start[0]
+        delta_column = end[1] - start[1]
         if delta_row and delta_column:
             if self.los_geometry == "axis4":
                 return False
@@ -830,90 +916,95 @@ class MiniDungeon:
         return self._sight_is_clear(start, end)
 
     def sight_distance(self, start: Coord, end: Coord) -> int:
-        """Dystans w kaflach dla zasiegu czaru i wyboru celu; rozni sie tylko dla skosow."""
+        """Dystans dla zasiegu czaru i wyboru celu; metryki roznia sie tylko na skosach."""
 
         if self.los_distance_metric == "manhattan":
-            return self._manhattan(start, end)
+            return manhattan(start, end)
         return max(abs(start[0] - end[0]), abs(start[1] - end[1]))
 
     def _sight_is_clear(self, start: Coord, end: Coord) -> bool:
-        """Czy sciana przecina promien srodek-srodek miedzy `start` i `end`.
+        """Czy zadna sciana nie przecina odcinka srodek-srodek (calkowitoliczbowa DDA).
 
-        Calkowitoliczbowa DDA; trafienie w naroznik rozstrzyga `_corner_is_open`.
+        Gdy odcinek przechodzi dokladnie przez naroznik, blokuja go dopiero sciany
+        po obu stronach naroznika (docs/rules/decisions.md).
         """
 
-        delta_row, delta_column = end[0] - start[0], end[1] - start[1]
+        delta_row = end[0] - start[0]
+        delta_column = end[1] - start[1]
         step_row = (delta_row > 0) - (delta_row < 0)
         step_column = (delta_column > 0) - (delta_column < 0)
-        span_row, span_column = abs(delta_row), abs(delta_column)
+        span_row = abs(delta_row)
+        span_column = abs(delta_column)
         row, column = start
-        crossings_row = crossings_column = 1
-        while crossings_row <= span_row or crossings_column <= span_column:
-            if crossings_row > span_row:
-                column += step_column
-                crossings_column += 1
-            elif crossings_column > span_column:
-                row += step_row
-                crossings_row += 1
+        crossed_rows = 1
+        crossed_columns = 1
+        while crossed_rows <= span_row or crossed_columns <= span_column:
+            if crossed_rows > span_row:
+                next_crossing = "column"
+            elif crossed_columns > span_column:
+                next_crossing = "row"
             else:
-                row_boundary = (2 * crossings_row - 1) * span_column
-                column_boundary = (2 * crossings_column - 1) * span_row
+                # porownanie odleglosci do kolejnej granicy wiersza i kolumny bez dzielenia
+                row_boundary = (2 * crossed_rows - 1) * span_column
+                column_boundary = (2 * crossed_columns - 1) * span_row
                 if row_boundary < column_boundary:
-                    row += step_row
-                    crossings_row += 1
+                    next_crossing = "row"
                 elif column_boundary < row_boundary:
-                    column += step_column
-                    crossings_column += 1
+                    next_crossing = "column"
                 else:
-                    sides = ((row + step_row, column), (row, column + step_column))
-                    if not self._corner_is_open(sides):
-                        return False
-                    row += step_row
-                    column += step_column
-                    crossings_row += 1
-                    crossings_column += 1
-            if (row, column) != end and not self._is_passable((row, column)):
+                    next_crossing = "corner"
+
+            if next_crossing == "corner":
+                sides = ((row + step_row, column), (row, column + step_column))
+                if not any(self.is_passable(cell) for cell in sides):
+                    return False
+            if next_crossing in ("row", "corner"):
+                row += step_row
+                crossed_rows += 1
+            if next_crossing in ("column", "corner"):
+                column += step_column
+                crossed_columns += 1
+            if (row, column) != end and not self.is_passable((row, column)):
                 return False
         return True
 
-    def _corner_is_open(self, sides: tuple[Coord, Coord]) -> bool:
-        """Styk czterech kafli blokuja tylko sciany po obu stronach (docs/rules/decisions.md)."""
+    # --- szukanie drogi ---
 
-        return any(self._is_passable(cell) for cell in sides)
-
-    def _next_step_bfs(self, start: Coord, goal: Coord, actor_id: int) -> Coord | None:
-        actor_kind = self.npcs[actor_id].kind
-        # wg papieru gobliny omijaja tylko gobliny i czarodziejow; w bloba,
-        # ogra i minitaura moga wejsc (kolizja). blob i ogr nie omijaja nikogo
-        blocked = set()
-        if actor_kind in {"goblin", "wizard"}:
+    def _next_step_bfs(self, npc: NPC, goal: Coord) -> Coord | None:
+        # Gobliny i czarodzieje omijaja tylko siebie nawzajem; w bloba, ogra
+        # i minitaura moga wejsc (kolizja). Blob i ogr nie omijaja nikogo.
+        start = npc.position
+        blocked: set[Coord] = set()
+        if npc.kind in {"goblin", "wizard"}:
             blocked = {
-                npc.position for npc in self.npcs.values()
-                if npc.npc_id != actor_id
-                   and npc.kind in {"goblin", "wizard"}
-                   and npc.position != goal
+                other.position
+                for other in self.npcs.values()
+                if other.npc_id != npc.npc_id
+                and other.kind in {"goblin", "wizard"}
+                and other.position != goal
             }
         if self.hero_position != goal:
             blocked.add(self.hero_position)
-        queue = deque([start])
+
         parents: dict[Coord, Coord | None] = {start: None}
+        queue = deque([start])
         while queue:
             current = queue.popleft()
             if current == goal:
                 break
             for neighbor in self._neighbors(current):
-                if neighbor in parents or neighbor in blocked or not self._is_passable(neighbor):
+                if neighbor in parents or neighbor in blocked or not self.is_passable(neighbor):
                     continue
                 parents[neighbor] = current
                 queue.append(neighbor)
         if goal not in parents:
             return None
-        return self._first_step(parents, start, goal)
+        return _first_step(parents, start, goal)
 
     def _next_step_astar(self, start: Coord, goal: Coord) -> Coord | None:
-        frontier: list[tuple[int, int, Coord]] = []
-        sequence = 0
-        heappush(frontier, (self._manhattan(start, goal), sequence, start))
+        # licznik wstawien rozstrzyga remisy w kopcu - kolejnosc jest czescia regul
+        inserted = 0
+        frontier: list[tuple[int, int, Coord]] = [(manhattan(start, goal), inserted, start)]
         parents: dict[Coord, Coord | None] = {start: None}
         costs = {start: 0}
         while frontier:
@@ -921,75 +1012,93 @@ class MiniDungeon:
             if current == goal:
                 break
             for neighbor in self._neighbors(current):
-                if not self._is_passable(neighbor):
+                if not self.is_passable(neighbor):
                     continue
-                new_cost = costs[current] + 1
-                if neighbor in costs and new_cost >= costs[neighbor]:
+                cost = costs[current] + 1
+                if neighbor in costs and cost >= costs[neighbor]:
                     continue
-                costs[neighbor] = new_cost
+                costs[neighbor] = cost
                 parents[neighbor] = current
-                sequence += 1
-                heappush(frontier, (new_cost + self._manhattan(neighbor, goal), sequence, neighbor))
+                inserted += 1
+                heappush(frontier, (cost + manhattan(neighbor, goal), inserted, neighbor))
         if goal not in parents:
             return None
-        return self._first_step(parents, start, goal)
-
-    @staticmethod
-    def _first_step(parents: dict[Coord, Coord | None], start: Coord, goal: Coord) -> Coord:
-        current = goal
-        while parents[current] is not None and parents[current] != start:
-            current = parents[current]  # type: ignore[assignment]
-        return current
+        return _first_step(parents, start, goal)
 
     def _neighbors(self, position: Coord) -> Iterator[Coord]:
-        for token in self.rules.value("pathfinding", "neighbor_order"):
-            yield self._offset(position, token)
+        for direction in self.rules.value("pathfinding", "neighbor_order"):
+            yield offset(position, direction)
 
-    @staticmethod
-    def _offset(position: Coord, direction: str) -> Coord:
-        dr, dc = DIRECTION_DELTA[direction]
-        return position[0] + dr, position[1] + dc
+    # --- mapa ---
 
-    @staticmethod
-    def _manhattan(first: Coord, second: Coord) -> int:
-        return abs(first[0] - second[0]) + abs(first[1] - second[1])
-
-    def _is_inside(self, position: Coord) -> bool:
+    def is_inside(self, position: Coord) -> bool:
         return 0 <= position[0] < self.height and 0 <= position[1] < self.width
 
-    def _is_passable(self, position: Coord) -> bool:
-        return self._is_inside(position) and self.terrain[position[0]][position[1]] != WALL
+    def is_passable(self, position: Coord) -> bool:
+        return self.is_inside(position) and self.terrain[position[0]][position[1]] != WALL
+
+    def passable_cells(self) -> list[Coord]:
+        return [
+            (row, column)
+            for row in range(self.height)
+            for column in range(self.width)
+            if self.terrain[row][column] != WALL
+        ]
 
     def _npc_at(self, position: Coord, exclude_id: int | None = None) -> NPC | None:
         matches = [
             npc for npc in self.npcs.values()
             if npc.position == position and npc.npc_id != exclude_id
         ]
-        return min(matches, key=lambda value: value.initial_order) if matches else None
+        return min(matches, key=lambda npc: npc.initial_order) if matches else None
+
+    # --- wyswietlanie ---
 
     def _render_cells(self) -> list[list[str]]:
-        """Siatka symboli: terrain pod obiektami, obiekty pod NPC, Hero na wierzchu."""
+        """Siatka symboli: teren pod obiektami, obiekty pod potworami, bohater na wierzchu."""
+
         cells = [list(row) for row in self.terrain]
-        for position, object_kind in self.objects.items():
-            cells[position[0]][position[1]] = SYMBOL_BY_OBJECT[object_kind]
+        for (row, column), kind in self.objects.items():
+            cells[row][column] = SYMBOL_BY_OBJECT[kind]
         if self.javelin_position is not None:
             row, column = self.javelin_position
             cells[row][column] = "j"
         for npc in self.npcs.values():
             row, column = npc.position
             cells[row][column] = SYMBOL_BY_NPC_KIND[npc.kind]
-        cells[self.hero_position[0]][self.hero_position[1]] = "@"
+        row, column = self.hero_position
+        cells[row][column] = "@"
         return cells
 
     def render(self) -> str:
-        cells = self._render_cells()
         column_header = "     " + " ".join(str(column % 10) for column in range(self.width))
         separator = "    +" + "-" * (2 * self.width + 1) + "+"
-        rendered_rows = [
-            f" {row:>2} | " + " ".join(line) + " |" for row, line in enumerate(cells)
+        rows = [
+            f" {row:>2} | " + " ".join(line) + " |"
+            for row, line in enumerate(self._render_cells())
         ]
+        javelin = "held" if self.javelin_held else self.javelin_position
         header = (
             f"HP: {self.hero_hp}/{self.PLAYER_MAX_HP}  pos:{self.hero_position}  "
-            f"javelin:{'held' if self.javelin_held else self.javelin_position}  done:{self.done}"
+            f"javelin:{javelin}  done:{self.done}"
         )
-        return "\n".join([header, column_header, separator, *rendered_rows, separator])
+        return "\n".join([header, column_header, separator, *rows, separator])
+
+
+def _is_stunned_minitaur(npc: NPC) -> bool:
+    return npc.kind == "minitaur" and npc.stunned_actions > 0
+
+
+def _stay(npc: NPC, reason: str) -> Event:
+    return {"type": "npc_stay", "actor_id": npc.npc_id, "reason": reason}
+
+
+def _npc_hits_hero_event(npc: NPC) -> Event:
+    return {"type": "collision", "mover": npc.npc_id, "target": "hero", "target_kind": "hero"}
+
+
+def _first_step(parents: dict[Coord, Coord | None], start: Coord, goal: Coord) -> Coord:
+    current = goal
+    while parents[current] is not None and parents[current] != start:
+        current = parents[current]  # type: ignore[assignment]
+    return current

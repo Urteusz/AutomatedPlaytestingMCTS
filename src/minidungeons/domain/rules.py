@@ -1,4 +1,4 @@
-"""Loading of the declarative MiniDungeons 2 ruleset."""
+"""Wczytywanie regul MiniDungeons 2 z JSON (data/rules/md2_rules.json)."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ DEFAULT_RULES_PATH = PROJECT_ROOT / "data" / "rules" / "md2_rules.json"
 
 
 class RulesError(ValueError):
-    """Raised when the rules JSON is missing or unreadable."""
+    """Brak pliku regul, zly JSON albo brak wymaganej wartosci."""
 
 
 @dataclass(frozen=True)
 class GameRules:
-    """Read-only access to the JSON ruleset."""
+    """Reguly tylko do odczytu; `value("hero", "max_hp")` siega w glab JSON."""
 
     data: dict[str, Any]
     source_path: Path
@@ -47,6 +47,6 @@ class GameRules:
 
 
 def load_rules(path: str | Path | None = None) -> GameRules:
-    """Load the default ruleset or a caller-supplied compatible JSON file."""
+    """Domyslne reguly albo zgodny plik podany przez wywolujacego."""
 
     return GameRules.load(path)
