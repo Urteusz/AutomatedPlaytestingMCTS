@@ -71,9 +71,8 @@ _KEYPAD_KEYS = (
     pygame.K_KP6, pygame.K_KP7, pygame.K_KP8, pygame.K_KP9, pygame.K_KP0,
     pygame.K_KP_MINUS,
 )
-MAP_KEYS = {
-    key: index for keys in (_ROW_KEYS, _KEYPAD_KEYS) for index, key in enumerate(keys)
-}
+MAP_KEYS = {key: index for index, key in enumerate(_ROW_KEYS)}
+MAP_KEYS.update({key: index for index, key in enumerate(_KEYPAD_KEYS)})
 
 
 @dataclass
@@ -87,15 +86,11 @@ class Dataset:
 
     def __post_init__(self) -> None:
         self.wins: dict[tuple[str, str], tuple[int, int]] = {}
-        for (persona, map_name, _), value in self.won.items():
+        for (persona, map_name, _), won in self.won.items():
             for key in ((map_name, persona), (map_name, ALL_PERSONAS)):
                 wins, games = self.wins.get(key, (0, 0))
-                self.wins[key] = (wins + bool(value), games + 1)
+                self.wins[key] = (wins + bool(won), games + 1)
         self.stats = aggregate_stats(self.rows)
-
-    @property
-    def label(self) -> str:
-        return self.results_path.stem
 
     def map_names(self) -> list[str]:
         return sorted({record["map"] for record in self.records})

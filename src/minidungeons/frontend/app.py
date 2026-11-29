@@ -7,12 +7,13 @@ pierwszym wejsciu w tryb, ktory ich potrzebuje.
 
 from __future__ import annotations
 
+import argparse
 import time
 from pathlib import Path
 
 import pygame
 
-from minidungeons.domain import MiniDungeon
+from minidungeons.domain import Action, MiniDungeon
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
 from minidungeons.domain.personas import PERSONA_NAMES
 from minidungeons.frontend import game_loop as board
@@ -20,8 +21,12 @@ from minidungeons.frontend import heatmap, ui
 from minidungeons.frontend.game_loop import (
     ACCENT,
     BG,
+    CONTROL,
+    HP_EMPTY,
     HP_GAIN,
     HP_LOSS,
+    KEY_BG,
+    KEYCAP_HEIGHT,
     LINE,
     MONSTER,
     MOVE_KEYS,
@@ -29,9 +34,11 @@ from minidungeons.frontend.game_loop import (
     PANEL,
     TEXT,
     TEXT_SOFT,
-    T,
-    describe_event,
+    TEXTS,
+    TREASURE_LID,
+    WHITE,
     keycap,
+    log_entry,
     text,
 )
 from minidungeons.frontend.replay import Agent, Replay
@@ -40,13 +47,99 @@ from minidungeons.infrastructure.traces import trace_path_for
 
 MODES = ("play", "replay", "heat")
 MODE_KEYS = {pygame.K_F1: "play", pygame.K_F2: "replay", pygame.K_F3: "heat"}
-DEFAULT_RESULTS = (("UCB1", "ucb1_bfs.csv"), ("GP", "ours_bfs_fix.csv"),
-                   ("PPO", "ppo_gen_sample.csv"))
-LABELS = (("ucb1", "UCB1"), ("ours", "GP"), ("ppo", "PPO"))
+DEFAULT_RESULTS = (
+    ("UCB1", "ucb1_bfs.csv"),
+    ("GP", "ours_bfs_fix.csv"),
+    ("PPO", "ppo_gen_sample.csv"),
+)
+AGENT_NAME_BY_PREFIX = (("ucb1", "UCB1"), ("ours", "GP"), ("ppo", "PPO"))
+DEFAULT_AGENT = "GP"
 MAPS = sorted(path.stem for path in MD2_BENCHMARK_DIR.glob("map*.txt"))
-MIN_PANEL, MIN_HEIGHT = 404, 780
-TICK_COLORS = {"kill": HP_LOSS, "treasure": (226, 176, 58), "potion": (239, 125, 156),
-               "portal": (63, 182, 200)}
+
+MIN_BOARD_AREA_WIDTH = 404
+MIN_WINDOW_HEIGHT = 780
+TABS_TOP = 20
+MODE_TOP = 74
+SECTION_GAP = 18
+PICKER_GAP = 10
+LOG_LIMIT = 6
+TABLE_ROW = 26
+RAMP_STEPS = 10
+TOAST_SECONDS = 4
+MIN_SPEED = 0.5
+MAX_SPEED = 64
+
+CONFIRM_KEYS = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
+SPEED_UP_KEYS = (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS)
+SPEED_DOWN_KEYS = (pygame.K_MINUS, pygame.K_KP_MINUS)
+
+TICK_COLORS = {
+    "kill": HP_LOSS,
+    "treasure": TREASURE_LID,
+    "potion": (239, 125, 156),
+    "portal": (63, 182, 200),
+}
+OUTCOMES = {
+    "win": ("result_win", HP_GAIN),
+    "death": ("result_death", HP_LOSS),
+    "limit": ("result_limit", MUTED),
+}
+# dwie kolumny wypelniane wierszami
+LEGEND_KINDS = (
+    "goblin",
+    "treasure",
+    "wizard",
+    "potion",
+    "blob",
+    "portal",
+    "ogre",
+    "trap",
+    "minitaur",
+    "exit",
+)
+
+
+def _agent_name(path: Path) -> str:
+    for prefix, name in AGENT_NAME_BY_PREFIX:
+        if path.stem.startswith(prefix):
+            return name
+    return path.stem
+
+
+def _cycled(options, current, step: int):
+    return options[(options.index(current) + step) % len(options)]
+
+
+def _shift_direction(event) -> int:
+    """Shift odwraca kierunek przelaczania."""
+
+    return -1 if event.mod & pygame.KMOD_SHIFT else 1
+
+
+def _decimal_comma(value: float) -> str:
+    return f"{value:.1f}".replace(".", ",")
+
+
+def _portals_text(pairs: int) -> str:
+    if not pairs:
+        return TEXTS["portals_0"]
+    if pairs == 1:
+        return TEXTS["portals_1"]
+    return TEXTS["portals_n"].format(n=pairs)
+
+
+def _legend_name(kind: str) -> str:
+    notes = TEXTS["legend_notes"]
+    return notes[kind] if kind in notes else TEXTS["names"][kind]
+
+
+def _footer(screen, x: int, keys: list[tuple[str, str]]) -> None:
+    ui.footer(screen, x, screen.get_height() - ui.FOOTER_MARGIN, keys)
+
+
+def _is_quit(event) -> bool:
+    quit_key = event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q)
+    return event.type == pygame.QUIT or quit_key
 
 
 class Sources:
@@ -54,8 +147,7 @@ class Sources:
 
     def __init__(self, results: list[Path] | None) -> None:
         if results:
-            self.items = [(next((name for prefix, name in LABELS if p.stem.startswith(prefix)),
-                                p.stem), Path(p)) for p in results]
+            self.items = [(_agent_name(path), Path(path)) for path in results]
         else:
             self.items = [(name, RESULTS_DIR / file) for name, file in DEFAULT_RESULTS]
         self.cache: dict[int, heatmap.Dataset | None] = {}
@@ -63,52 +155,66 @@ class Sources:
     def names(self) -> list[str]:
         return [name for name, _ in self.items]
 
+    def path(self, index: int) -> Path:
+        return self.items[index][1]
+
+    def default_index(self) -> int:
+        names = self.names()
+        return names.index(DEFAULT_AGENT) if DEFAULT_AGENT in names else 0
+
     def available(self, index: int) -> bool:
-        path = self.items[index][1]
+        path = self.path(index)
         return path.exists() and trace_path_for(path).exists()
 
 
 class PlayMode:
     def __init__(self, app: App, map_path: Path | None, rules: Path | None,
                  portal_pairs: Path | None) -> None:
-        self.app, self.rules, self.portal_pairs = app, rules, portal_pairs
-        self.custom = map_path if map_path and map_path.stem not in MAPS else None
+        self.app = app
+        self.rules = rules
+        self.portal_pairs = portal_pairs
+        self.custom_map = map_path if map_path and map_path.stem not in MAPS else None
         self.legend = True
-        self.env: MiniDungeon | None = None
+        self.game: MiniDungeon | None = None
 
     def sync(self) -> None:
         name = self.app.map_name
-        if self.env is None or self.env.map_path.stem != name:
-            path = self.custom if self.custom and self.custom.stem == name \
-                else MD2_BENCHMARK_DIR / f"{name}.txt"
-            self.env = MiniDungeon(path, rules_path=self.rules, portal_pairs_path=self.portal_pairs)
+        if self.game is None or self.game.map_path.stem != name:
+            self.game = MiniDungeon(self._map_path(name), rules_path=self.rules,
+                                    portal_pairs_path=self.portal_pairs)
             self.restart()
 
+    def _map_path(self, name: str) -> Path:
+        if self.custom_map and self.custom_map.stem == name:
+            return self.custom_map
+        return MD2_BENCHMARK_DIR / f"{name}.txt"
+
     def restart(self) -> None:
-        self.env.reset()
+        self.game.reset()
         self.history: list[tuple[MiniDungeon, list]] = []
         self.log: list[tuple] = []
         self.aim: tuple[int, int] | None = None
 
     def step(self, action) -> None:
-        if self.env.done or action not in self.env.legal_actions():
+        if self.game.done or action not in self.game.legal_actions():
             return
         self.aim = None
-        self.history.append((self.env.clone(), list(self.log)))
-        _, info = self.env.step(action)
-        turn = self.env.metrics.turns_taken
+        self.history.append((self.game.clone(), list(self.log)))
+        _, info = self.game.step(action)
+        turn = self.game.metrics.turns_taken
         for event in info["events"]:
-            described = describe_event(event)
-            if described and (not self.log or self.log[0][:2] != (turn, described[0])):
-                self.log.insert(0, (turn, *described))
+            newest = self.log[0] if self.log else None
+            entry = log_entry(event, turn, newest)
+            if entry:
+                self.log.insert(0, entry)
 
     def undo(self) -> None:
         if self.history:
-            self.env, self.log = self.history.pop()
+            self.game, self.log = self.history.pop()
 
     def key(self, event) -> None:
         if event.key in MOVE_KEYS:
-            self.step(board.Action.move(MOVE_KEYS[event.key]))
+            self.step(Action.move(MOVE_KEYS[event.key]))
         elif event.key == pygame.K_z:
             self.undo()
         elif event.key == pygame.K_r:
@@ -116,19 +222,27 @@ class PlayMode:
         elif event.key == pygame.K_l:
             self.legend = not self.legend
         elif event.key == pygame.K_t:
-            # cel rzutu z klawiatury: kolejny legalny cel w stalej kolejnosci
-            cells = sorted(board.throw_targets(self.env))
-            if cells:
-                index = cells.index(self.aim) + 1 if self.aim in cells else 0
-                self.aim = cells[index % len(cells)]
-        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-            targets = board.throw_targets(self.env)
-            if self.aim in targets:
-                self.step(targets[self.aim])
+            self.cycle_aim()
+        elif event.key in CONFIRM_KEYS:
+            self.throw_at_aim()
+
+    def cycle_aim(self) -> None:
+        """Cel rzutu z klawiatury: kolejny legalny cel w stalej kolejnosci."""
+
+        cells = sorted(board.throw_targets(self.game))
+        if not cells:
+            return
+        index = cells.index(self.aim) + 1 if self.aim in cells else 0
+        self.aim = cells[index % len(cells)]
+
+    def throw_at_aim(self) -> None:
+        targets = board.throw_targets(self.game)
+        if self.aim in targets:
+            self.step(targets[self.aim])
 
     def click(self, pos) -> None:
-        npc = board.check_npc(pos, self.env)
-        targets = board.throw_targets(self.env)
+        npc = board.check_npc(pos, self.game)
+        targets = board.throw_targets(self.game)
         if npc is not None and npc.position in targets:
             self.step(targets[npc.position])
 
@@ -136,97 +250,115 @@ class PlayMode:
         pass
 
     def draw(self, screen, hits: ui.Hits, x: int, y: int) -> None:
-        env = self.env
-        targets = board.throw_targets(env)
-        hovered = board.cell_at(pygame.mouse.get_pos(), env)
-        aimed = self.aim if self.aim in targets else None
-        active = aimed or (hovered if hovered in targets else None)
-        board.draw_board(screen, env, targets=targets, active=None if env.done else active,
-                         aim_key="Enter" if aimed else T["click"])
-        if env.done:
-            self.result_strip(screen)
-
-        y = self.app.map_header(screen, hits, x, y, env)
-        y = self.status(screen, x, y, len(targets)) + 18
-        y = self.progress(screen, x, y) + 18
-        y = ui.label(screen, T["log"], x, y) + 4
-        y = ui.log_list(screen, x, y, self.log, 6, T["log_empty"]) + 12
+        targets = board.throw_targets(self.game)
+        self.draw_board(screen, targets)
+        y = self.app.map_header(screen, hits, x, y, self.game)
+        y = self.status(screen, x, y, len(targets)) + SECTION_GAP
+        y = self.progress(screen, x, y) + SECTION_GAP
+        y = ui.label(screen, TEXTS["log"], x, y) + 4
+        y = ui.log_list(screen, x, y, self.log, LOG_LIMIT, TEXTS["log_empty"]) + 12
         if self.legend:
             self.legend_grid(screen, x, y)
-        keys = [("WASD", T["keys"]["move"]), ("klik", T["keys"]["throw"]),
-                ("T", T["keys"]["aim"]), ("Enter", T["keys"]["throw"]),
-                ("Z", T["keys"]["undo"]), ("R", T["keys"]["restart"]), ("[ ]", T["keys"]["map"])]
+        _footer(screen, x, self.footer_keys())
+
+    def draw_board(self, screen, targets) -> None:
+        hovered = board.cell_at(pygame.mouse.get_pos(), self.game)
+        aimed = self.aim if self.aim in targets else None
+        active = aimed or (hovered if hovered in targets else None)
+        if self.game.done:
+            active = None
+        aim_key = "Enter" if aimed else TEXTS["click"]
+        board.draw_board(screen, self.game, targets=targets, active=active, aim_key=aim_key)
+        if self.game.done:
+            self.result_strip(screen)
+
+    def footer_keys(self) -> list[tuple[str, str]]:
+        names = TEXTS["keys"]
+        keys = [
+            ("WASD", names["move"]),
+            ("klik", names["throw"]),
+            ("T", names["aim"]),
+            ("Enter", names["throw"]),
+            ("Z", names["undo"]),
+            ("R", names["restart"]),
+            ("[ ]", names["map"]),
+        ]
         if not self.legend:
-            keys.append(("L", T["legend"].lower()))
-        ui.footer(screen, x, screen.get_height() - 18, keys)
+            keys.append(("L", TEXTS["legend"].lower()))
+        return keys
 
     def result_strip(self, screen) -> None:
-        won = self.env.outcome == "exit"
-        width = board.board_size(self.env)[0] - board.LABEL
+        game = self.game
+        won = game.outcome == "exit"
+        width = board.board_size(game)[0] - board.LABEL
         strip = pygame.Rect(board.origin[0], board.origin[1], width, 48)
-        if self.env.hero_position[0] < self.env.height // 2:  # nie zaslaniac bohatera
-            strip.bottom = board.origin[1] + self.env.height * board.block_max_size
+        if game.hero_position[0] < game.height // 2:  # nie zaslaniac bohatera
+            strip.bottom = board.origin[1] + game.height * board.block_max_size
         overlay = pygame.Surface(strip.size, pygame.SRCALPHA)
         overlay.fill((*BG, 235))
         screen.blit(overlay, strip)
         pygame.draw.rect(screen, HP_GAIN if won else HP_LOSS, strip, 2)
-        turn = self.env.metrics.turns_taken
-        text(screen, (T["won"] if won else T["died"]).format(t=turn),
-             (strip.left + 14, strip.top + 7), 14, TEXT, "semibold")
-        text(screen, T["result_keys"], (strip.left + 14, strip.top + 27), 12, TEXT_SOFT)
+        message = TEXTS["won"] if won else TEXTS["died"]
+        text(screen, message.format(t=game.metrics.turns_taken), (strip.left + 14, strip.top + 7),
+             14, TEXT, "semibold")
+        text(screen, TEXTS["result_keys"], (strip.left + 14, strip.top + 27), 12, TEXT_SOFT)
 
     def status(self, screen, x: int, y: int, in_range: int) -> int:
-        env = self.env
         rect = pygame.Rect(x, y, ui.INNER, 84)
         ui.card(screen, rect)
-        left = x + 14
-        text(screen, T["health"], (left, y + 12), 11, MUTED)
-        hp = text(screen, str(env.hero_hp), (left, y + 28), 24, TEXT, "monobold")
-        text(screen, f"/{env.PLAYER_MAX_HP}", (hp.right, hp.bottom - 4), 14, MUTED, "mono",
-             "bottomleft")
-        for index in range(env.PLAYER_MAX_HP):
-            color = HP_LOSS if index < env.hero_hp else (47, 52, 58)
-            pygame.draw.rect(screen, color, pygame.Rect(left + index * 13, y + 64, 11, 6),
-                             border_radius=1)
-        middle = x + 166
-        text(screen, T["javelin"], (middle, y + 12), 11, MUTED)
-        held = env.javelin_held
-        text(screen, T["javelin_held"] if held else T["javelin_ground"], (middle, y + 30), 14, TEXT,
-             "semibold")
-        if held and in_range:
-            text(screen, T["in_range"].format(n=in_range), (middle, y + 54), 12, ACCENT)
-        right = x + 252
-        text(screen, T["turn"], (right, y + 12), 11, MUTED)
-        text(screen, str(env.metrics.turns_taken), (right, y + 28), 24, TEXT, "monobold")
+        self._health(screen, x + ui.CARD_PAD, y)
+        self._javelin(screen, x + 166, y, in_range)
+        self._turn(screen, x + 252, y)
         return rect.bottom
 
+    def _health(self, screen, left: int, top: int) -> None:
+        game = self.game
+        text(screen, TEXTS["health"], (left, top + 12), 11, MUTED)
+        hp = text(screen, str(game.hero_hp), (left, top + 28), 24, TEXT, "monobold")
+        text(screen, f"/{game.PLAYER_MAX_HP}", (hp.right, hp.bottom - 4), 14, MUTED, "mono",
+             "bottomleft")
+        for index in range(game.PLAYER_MAX_HP):
+            color = HP_LOSS if index < game.hero_hp else HP_EMPTY
+            pip = pygame.Rect(left + index * 13, top + 64, 11, 6)
+            pygame.draw.rect(screen, color, pip, border_radius=1)
+
+    def _javelin(self, screen, left: int, top: int, in_range: int) -> None:
+        held = self.game.javelin_held
+        text(screen, TEXTS["javelin"], (left, top + 12), 11, MUTED)
+        state = TEXTS["javelin_held"] if held else TEXTS["javelin_ground"]
+        text(screen, state, (left, top + 30), 14, TEXT, "semibold")
+        if held and in_range:
+            text(screen, TEXTS["in_range"].format(n=in_range), (left, top + 54), 12, ACCENT)
+
+    def _turn(self, screen, left: int, top: int) -> None:
+        text(screen, TEXTS["turn"], (left, top + 12), 11, MUTED)
+        text(screen, str(self.game.metrics.turns_taken), (left, top + 28), 24, TEXT, "monobold")
+
     def progress(self, screen, x: int, y: int) -> int:
-        env, metrics = self.env, self.env.metrics
-        rows = ((T["monsters"], metrics.monsters_slain, env._initial_killable_monsters),
-                (T["treasures"], metrics.treasures_opened, env._initial_treasures),
-                (T["potions"], metrics.potions_drunk, env._initial_potions))
+        game = self.game
+        metrics = game.metrics
+        rows = [
+            (TEXTS["monsters"], metrics.monsters_slain, game.initial_killable_monsters),
+            (TEXTS["treasures"], metrics.treasures_opened, game.initial_treasures),
+            (TEXTS["potions"], metrics.potions_drunk, game.initial_potions),
+        ]
         for name, done, total in rows:
             text(screen, name, (x, y + 7), 13, TEXT_SOFT, anchor="midleft")
-            ui.bar(screen, pygame.Rect(x + 84, y + 5, ui.INNER - 84 - 50, 4),
-                   done / total if total else 0)
+            fraction = done / total if total else 0
+            ui.bar(screen, pygame.Rect(x + 84, y + 5, ui.INNER - 84 - 50, 4), fraction)
             text(screen, f"{done}/{total}", (x + ui.INNER, y + 7), 12, TEXT, "mono", "midright")
             y += 22
         return y
 
     def legend_grid(self, screen, x: int, y: int) -> None:
-        text(screen, T["legend"], (x, y), 12, MUTED)
-        text(screen, T["legend_hide"], (x + ui.INNER, y), 12, MUTED, anchor="topright")
+        text(screen, TEXTS["legend"], (x, y), 12, MUTED)
+        text(screen, TEXTS["legend_hide"], (x + ui.INNER, y), 12, MUTED, anchor="topright")
         y += 22
-        names, notes = T["names"], T["legend_notes"]
-        items = [("goblin", names["goblin"]), ("treasure", names["treasure"]),
-                 ("wizard", names["wizard"]), ("potion", names["potion"]),
-                 ("blob", names["blob"]), ("portal", notes["portal"]),
-                 ("ogre", notes["ogre"]), ("trap", names["trap"]),
-                 ("minitaur", notes["minitaur"]), ("exit", names["exit"])]
-        for index, (kind, name) in enumerate(items):
-            cx, cy = x + (index % 2) * (ui.INNER // 2), y + (index // 2) * 22
-            mini_token(screen, kind, pygame.Rect(cx, cy, 18, 18))
-            text(screen, name, (cx + 26, cy + 9), 12, TEXT_SOFT, anchor="midleft")
+        for index, kind in enumerate(LEGEND_KINDS):
+            left = x + (index % 2) * (ui.INNER // 2)
+            top = y + (index // 2) * 22
+            mini_token(screen, kind, pygame.Rect(left, top, 18, 18))
+            text(screen, _legend_name(kind), (left + 26, top + 9), 12, TEXT_SOFT, anchor="midleft")
 
 
 def mini_token(screen, kind: str, rect: pygame.Rect) -> None:
@@ -237,10 +369,11 @@ def mini_token(screen, kind: str, rect: pygame.Rect) -> None:
         pygame.draw.rect(screen, color, rect, border_radius=4)
         if kind == "minitaur":
             pygame.draw.rect(screen, TEXT_SOFT, rect, 2, border_radius=4)
-        text(screen, glyph, rect.center, 10, (255, 255, 255), "monobold", "center")
+        text(screen, glyph, rect.center, 10, WHITE, "monobold", "center")
     elif kind == "treasure":
-        pygame.draw.rect(screen, board.TREASURE, rect.inflate(-2, -4), border_radius=2)
-        pygame.draw.rect(screen, board.TREASURE_INK, rect.inflate(-2, -4), 1, border_radius=2)
+        chest = rect.inflate(-2, -4)
+        pygame.draw.rect(screen, board.TREASURE, chest, border_radius=2)
+        pygame.draw.rect(screen, board.TREASURE_INK, chest, 1, border_radius=2)
     elif kind == "potion":
         pygame.draw.circle(screen, board.POTION, rect.center, 8)
         pygame.draw.circle(screen, board.POTION_INK, rect.center, 8, 1)
@@ -255,38 +388,49 @@ def mini_token(screen, kind: str, rect: pygame.Rect) -> None:
 class ReplayMode:
     def __init__(self, app: App, persona: str, trial: int, speed: float) -> None:
         self.app = app
-        self.persona, self.trial, self.speed = persona, trial, speed
+        self.persona = persona
+        self.trial = trial
+        self.speed = speed
         self.replay: Replay | None = None
-        self.paused, self.elapsed = False, 0.0
+        self.paused = False
+        self.elapsed = 0.0
 
     @property
-    def env(self) -> MiniDungeon:
-        return self.replay.env
+    def game(self) -> MiniDungeon:
+        return self.replay.game
 
     def sync(self) -> None:
         if self.replay is None:
-            agents = [Agent(name, self.app.dataset(index))
-                      for index, name in enumerate(self.app.sources.names())]
-            start = self.app.sources.names().index("GP") if "GP" in self.app.sources.names() else 0
-            self.replay = Replay(agents, self.persona, self.app.board_map(), self.trial)
-            self.replay.agent = start
-            self.replay.load()
+            self.replay = self._create_replay()
         if self.replay.map_name != self.app.board_map():
             self.replay.pick("map_name", self.app.board_map())
 
+    def _create_replay(self) -> Replay:
+        sources = self.app.sources
+        agents = [Agent(name, self.app.dataset(index))
+                  for index, name in enumerate(sources.names())]
+        start_agent = sources.default_index()
+        replay = Replay(agents, self.persona, self.app.board_map(), self.trial)
+        replay.agent = start_agent
+        replay.load()
+        return replay
+
     def trials(self) -> int:
-        found = self.replay.agents[self.replay.agent].trials(self.replay.persona,
-                                                             self.replay.map_name)
+        """Liczba prob do przelaczania; bez sladow 50, jak w eksperymencie."""
+
+        agent = self.replay.agents[self.replay.agent]
+        found = agent.trials(self.replay.persona, self.replay.map_name)
         return max(found, default=49) + 1
 
     def set_trial(self, step: int) -> None:
         self.replay.pick("trial", (self.replay.trial + step) % self.trials())
 
     def set_speed(self, factor: float) -> None:
-        self.speed = min(max(self.speed * factor, 0.5), 64)
+        self.speed = min(max(self.speed * factor, MIN_SPEED), MAX_SPEED)
 
     def key(self, event) -> None:
-        replay, back = self.replay, -1 if event.mod & pygame.KMOD_SHIFT else 1
+        replay = self.replay
+        direction = _shift_direction(event)
         if event.key == pygame.K_SPACE:
             self.paused = not self.paused
         elif event.key == pygame.K_RIGHT:
@@ -298,14 +442,14 @@ class ReplayMode:
         elif event.key == pygame.K_END:
             replay.seek(len(replay.actions))
         elif event.key == pygame.K_TAB:
-            replay.cycle("agent", list(range(len(replay.agents))), back)
+            replay.cycle("agent", list(range(len(replay.agents))), direction)
         elif event.key == pygame.K_p:
-            replay.cycle("persona", list(PERSONA_NAMES), back)
+            replay.cycle("persona", list(PERSONA_NAMES), direction)
         elif event.key == pygame.K_n:
-            self.set_trial(back)
-        elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+            self.set_trial(direction)
+        elif event.key in SPEED_UP_KEYS:
             self.set_speed(2)
-        elif event.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+        elif event.key in SPEED_DOWN_KEYS:
             self.set_speed(0.5)
 
     def click(self, _) -> None:
@@ -321,122 +465,167 @@ class ReplayMode:
         else:
             self.replay.advance()
 
-    def draw(self, screen, hits: ui.Hits, x: int, y: int) -> None:
-        replay, sources = self.replay, self.app.sources
-        board.draw_board(screen, replay.env, trail=replay.path[:replay.cursor + 1])
-        agent = replay.agents[replay.agent]
-        if agent.dataset is None:
-            self.app.board_message(screen, T["error_title"],
-                                   T["error_body"].format(file=sources.items[replay.agent][1]),
-                                   HP_LOSS)
-        elif not replay.actions:
-            self.app.board_message(screen, T["no_trace_title"], T["no_trace_body"].format(
-                agent=agent.name, persona=T["persona_names"][replay.persona],
-                map=replay.map_name, trial=replay.trial,
-                file=trace_path_for(sources.items[replay.agent][1]).name), light=True)
-
-        y = ui.picker_row(screen, hits, x, y, T["agent"], sources.names(), replay.agent,
-                          lambda i: replay.pick("agent", i), "Tab") + 10
-        shorts = [T["persona_short"][p] for p in PERSONA_NAMES]
-        y = ui.picker_row(screen, hits, x, y, T["persona"], shorts,
-                          PERSONA_NAMES.index(replay.persona),
-                          lambda i: replay.pick("persona", PERSONA_NAMES[i]), "P") + 10
-        half = (ui.INNER - 10) // 2
-        ui.stepper(screen, hits, pygame.Rect(x, y, half, 34), T["map"], replay.map_name,
-                   lambda: self.app.step_map(-1), lambda: self.app.step_map(1))
-        ui.stepper(screen, hits, pygame.Rect(x + half + 10, y, half, 34), T["trial"],
-                   f"{replay.trial} / {self.trials()}", lambda: self.set_trial(-1),
-                   lambda: self.set_trial(1))
-        y = self.timeline(screen, hits, x, y + 34 + 18) + 18
-        y = self.stats(screen, x, y) + 18
-        y = ui.label(screen, T["log"], x, y) + 4
-        past = [entry for entry in replay.entries if entry[0] <= replay.cursor][::-1]
-        upcoming = next((entry for entry in replay.entries if entry[0] > replay.cursor), None)
-        entries = past
-        if upcoming:
-            turn, description, delta, color = upcoming
-            entries = [(turn, T["next"].format(text=description), delta, color), *past]
-        ui.log_list(screen, x, y, entries, 6, T["log_empty"], dim_first=upcoming is not None)
-        ui.footer(screen, x, screen.get_height() - 18, [
-            ("Spacja", T["keys"]["pause"]), ("← →", T["keys"]["step"]),
-            ("Home", T["keys"]["start"]), ("N", T["keys"]["trial"]), ("[ ]", T["keys"]["map"])])
-
-    def timeline(self, screen, hits: ui.Hits, x: int, y: int) -> int:
-        replay = self.replay
-        total = max(len(replay.actions), 1)
-        rect = pygame.Rect(x, y, ui.INNER, 182)
-        ui.card(screen, rect)
-        left, width = x + 14, ui.INNER - 28
-        turn = text(screen, str(replay.cursor), (left, y + 12), 22, TEXT, "monobold")
-        text(screen, T["of_turns"].format(n=len(replay.actions)), (turn.right, turn.bottom - 5),
-             13, MUTED, anchor="bottomleft")
-        if replay.actions:
-            outcome = {"win": (T["result_win"], HP_GAIN), "death": (T["result_death"], HP_LOSS),
-                       "limit": (T["result_limit"], MUTED)}[replay.outcome]
-            label = text(screen, outcome[0].format(n=len(replay.actions)),
-                         (rect.right - 14, y + 20), 12, outcome[1], anchor="topright")
-            pygame.draw.circle(screen, outcome[1], (label.left - 8, label.centery), 4)
-        track = pygame.Rect(left, y + 50, width, 26)
-        pygame.draw.line(screen, (51, 56, 63), (track.left, track.centery),
-                         (track.right, track.centery), 2)
-        played = track.left + round(width * replay.cursor / total)
-        pygame.draw.line(screen, TEXT, (track.left, track.centery), (played, track.centery), 2)
-        for tick_turn, kind in replay.ticks:
-            tx = track.left + round(width * tick_turn / total)
-            pygame.draw.rect(screen, TICK_COLORS[kind], pygame.Rect(tx - 1, track.top + 4, 3, 18),
-                             border_radius=1)
-        pygame.draw.rect(screen, (255, 255, 255), pygame.Rect(played - 2, track.top + 3, 4, 20),
-                         border_radius=2)
-
-        def seek(_track=track, _total=total) -> None:
-            fraction = (pygame.mouse.get_pos()[0] - _track.left) / _track.width
-            replay.seek(round(min(max(fraction, 0), 1) * len(replay.actions)))
-
-        hits.add(track, seek)
-        legend_x = left
-        for kind, color in TICK_COLORS.items():
-            pygame.draw.rect(screen, color, pygame.Rect(legend_x, y + 86, 3, 10))
-            legend_x = text(screen, T["ticks"][kind], (legend_x + 8, y + 84), 11, MUTED).right + 12
-        buttons = (("first", lambda: replay.seek(0)),
-                   ("back", lambda: replay.seek(replay.cursor - 1)),
-                   ("play", self.toggle), ("forward", replay.advance),
-                   ("last", lambda: replay.seek(len(replay.actions))))
-        for index, (icon, action) in enumerate(buttons):
-            button = pygame.Rect(left + index * 44, y + 106, 38, 32)
-            active = icon == "play"
-            pygame.draw.rect(screen, TEXT if active else (34, 38, 43), button, border_radius=6)
-            if not active:
-                pygame.draw.rect(screen, (51, 56, 63), button, 1, border_radius=6)
-            transport_icon(screen, icon if not (active and not self.paused) else "pause",
-                           button.center, BG if active else TEXT)
-            hits.add(button, action)
-        row = y + 150
-        text(screen, T["tempo"], (left, row + 10), 12, MUTED, anchor="midleft")
-        minus = keycap(screen, (left + 64, row), "-")
-        hits.add(pygame.Rect(left + 64, row, minus, 19), lambda: self.set_speed(0.5))
-        speed = text(screen, T["speed"].format(v=f"{self.speed:g}"), (left + 64 + minus + 10,
-                                                                     row + 10),
-                     12, TEXT, "mono", "midleft")
-        plus = keycap(screen, (speed.right + 10, row), "+")
-        hits.add(pygame.Rect(speed.right + 10, row, plus, 19), lambda: self.set_speed(2))
-        return rect.bottom
-
     def toggle(self) -> None:
         if self.replay.cursor >= len(self.replay.actions):
             self.replay.seek(0)
         self.paused = not self.paused
 
+    def draw(self, screen, hits: ui.Hits, x: int, y: int) -> None:
+        replay = self.replay
+        board.draw_board(screen, replay.game, trail=replay.path[:replay.cursor + 1])
+        self._board_message(screen)
+        y = self._pickers(screen, hits, x, y) + SECTION_GAP
+        y = self.timeline(screen, hits, x, y) + SECTION_GAP
+        y = self.stats(screen, x, y) + SECTION_GAP
+        y = ui.label(screen, TEXTS["log"], x, y) + 4
+        entries, has_upcoming = self._log_entries()
+        ui.log_list(screen, x, y, entries, LOG_LIMIT, TEXTS["log_empty"], dim_first=has_upcoming)
+        names = TEXTS["keys"]
+        _footer(screen, x, [
+            ("Spacja", names["pause"]),
+            ("← →", names["step"]),
+            ("Home", names["start"]),
+            ("N", names["trial"]),
+            ("[ ]", names["map"]),
+        ])
+
+    def _board_message(self, screen) -> None:
+        replay = self.replay
+        agent = replay.agents[replay.agent]
+        results_path = self.app.sources.path(replay.agent)
+        if agent.dataset is None:
+            body = TEXTS["error_body"].format(file=results_path)
+            self.app.board_message(screen, TEXTS["error_title"], body, HP_LOSS)
+        elif not replay.actions:
+            body = TEXTS["no_trace_body"].format(
+                agent=agent.name, persona=TEXTS["persona_names"][replay.persona],
+                map=replay.map_name, trial=replay.trial, file=trace_path_for(results_path).name)
+            self.app.board_message(screen, TEXTS["no_trace_title"], body, light=True)
+
+    def _pickers(self, screen, hits: ui.Hits, x: int, y: int) -> int:
+        replay = self.replay
+        y = ui.picker_row(screen, hits, x, y, TEXTS["agent"], self.app.sources.names(),
+                          replay.agent, lambda i: replay.pick("agent", i), "Tab") + PICKER_GAP
+        persona_labels = [TEXTS["persona_short"][persona] for persona in PERSONA_NAMES]
+        y = ui.picker_row(screen, hits, x, y, TEXTS["persona"], persona_labels,
+                          PERSONA_NAMES.index(replay.persona),
+                          lambda i: replay.pick("persona", PERSONA_NAMES[i]), "P") + PICKER_GAP
+        half = (ui.INNER - 10) // 2
+        ui.stepper(screen, hits, pygame.Rect(x, y, half, 34), TEXTS["map"], replay.map_name,
+                   lambda: self.app.step_map(-1), lambda: self.app.step_map(1))
+        ui.stepper(screen, hits, pygame.Rect(x + half + 10, y, half, 34), TEXTS["trial"],
+                   f"{replay.trial} / {self.trials()}", lambda: self.set_trial(-1),
+                   lambda: self.set_trial(1))
+        return y + 34
+
+    def _log_entries(self) -> tuple[list, bool]:
+        """Wpisy do biezacej tury od najnowszego, a nad nimi nastepne zdarzenie partii."""
+
+        replay = self.replay
+        past = [entry for entry in replay.entries if entry[0] <= replay.cursor][::-1]
+        upcoming = next((entry for entry in replay.entries if entry[0] > replay.cursor), None)
+        if upcoming is None:
+            return past, False
+        turn, description, delta, color = upcoming
+        return [(turn, TEXTS["next"].format(text=description), delta, color), *past], True
+
+    def timeline(self, screen, hits: ui.Hits, x: int, y: int) -> int:
+        rect = pygame.Rect(x, y, ui.INNER, 182)
+        ui.card(screen, rect)
+        left = x + ui.CARD_PAD
+        width = ui.INNER - 2 * ui.CARD_PAD
+        self._timeline_header(screen, rect, left)
+        self._timeline_track(screen, hits, pygame.Rect(left, y + 50, width, 26))
+        self._tick_legend(screen, left, y + 84)
+        self._transport_buttons(screen, hits, left, y + 106)
+        self._speed_row(screen, hits, left, y + 150)
+        return rect.bottom
+
+    def _timeline_header(self, screen, card: pygame.Rect, left: int) -> None:
+        replay = self.replay
+        turns = len(replay.actions)
+        cursor = text(screen, str(replay.cursor), (left, card.top + 12), 22, TEXT, "monobold")
+        text(screen, TEXTS["of_turns"].format(n=turns), (cursor.right, cursor.bottom - 5), 13,
+             MUTED, anchor="bottomleft")
+        if not replay.actions:
+            return
+        text_key, color = OUTCOMES[replay.outcome]
+        outcome = text(screen, TEXTS[text_key].format(n=turns),
+                       (card.right - ui.CARD_PAD, card.top + 20), 12, color, anchor="topright")
+        pygame.draw.circle(screen, color, (outcome.left - 8, outcome.centery), 4)
+
+    def _timeline_track(self, screen, hits: ui.Hits, track: pygame.Rect) -> None:
+        replay = self.replay
+        total = max(len(replay.actions), 1)
+        middle = track.centery
+        pygame.draw.line(screen, CONTROL, (track.left, middle), (track.right, middle), 2)
+        played = track.left + round(track.width * replay.cursor / total)
+        pygame.draw.line(screen, TEXT, (track.left, middle), (played, middle), 2)
+        for turn, kind in replay.ticks:
+            tick_x = track.left + round(track.width * turn / total)
+            tick = pygame.Rect(tick_x - 1, track.top + 4, 3, 18)
+            pygame.draw.rect(screen, TICK_COLORS[kind], tick, border_radius=1)
+        handle = pygame.Rect(played - 2, track.top + 3, 4, 20)
+        pygame.draw.rect(screen, WHITE, handle, border_radius=2)
+        hits.add(track, lambda: self._seek_to_mouse(track))
+
+    def _seek_to_mouse(self, track: pygame.Rect) -> None:
+        fraction = (pygame.mouse.get_pos()[0] - track.left) / track.width
+        fraction = min(max(fraction, 0), 1)
+        self.replay.seek(round(fraction * len(self.replay.actions)))
+
+    def _tick_legend(self, screen, left: int, top: int) -> None:
+        for kind, color in TICK_COLORS.items():
+            pygame.draw.rect(screen, color, pygame.Rect(left, top + 2, 3, 10))
+            name = text(screen, TEXTS["ticks"][kind], (left + 8, top), 11, MUTED)
+            left = name.right + 12
+
+    def _transport_buttons(self, screen, hits: ui.Hits, left: int, top: int) -> None:
+        replay = self.replay
+        buttons = (
+            ("first", lambda: replay.seek(0)),
+            ("back", lambda: replay.seek(replay.cursor - 1)),
+            ("play", self.toggle),
+            ("forward", replay.advance),
+            ("last", lambda: replay.seek(len(replay.actions))),
+        )
+        for index, (icon, action) in enumerate(buttons):
+            button = pygame.Rect(left + index * 44, top, 38, 32)
+            if icon == "play":
+                pygame.draw.rect(screen, TEXT, button, border_radius=6)
+                transport_icon(screen, "play" if self.paused else "pause", button.center, BG)
+            else:
+                pygame.draw.rect(screen, KEY_BG, button, border_radius=6)
+                pygame.draw.rect(screen, CONTROL, button, 1, border_radius=6)
+                transport_icon(screen, icon, button.center, TEXT)
+            hits.add(button, action)
+
+    def _speed_row(self, screen, hits: ui.Hits, left: int, top: int) -> None:
+        text(screen, TEXTS["tempo"], (left, top + 10), 12, MUTED, anchor="midleft")
+        minus_left = left + 64
+        minus_width = keycap(screen, (minus_left, top), "-")
+        hits.add(pygame.Rect(minus_left, top, minus_width, KEYCAP_HEIGHT),
+                 lambda: self.set_speed(0.5))
+        speed = text(screen, TEXTS["speed"].format(v=f"{self.speed:g}"),
+                     (minus_left + minus_width + 10, top + 10), 12, TEXT, "mono", "midleft")
+        plus_left = speed.right + 10
+        plus_width = keycap(screen, (plus_left, top), "+")
+        hits.add(pygame.Rect(plus_left, top, plus_width, KEYCAP_HEIGHT), lambda: self.set_speed(2))
+
     def stats(self, screen, x: int, y: int) -> int:
-        env = self.replay.env
-        metrics = env.metrics
-        cells = ((T["health"], f"{env.hero_hp}/{env.PLAYER_MAX_HP}"),
-                 (T["monsters"], f"{metrics.monsters_slain}/{env._initial_killable_monsters}"),
-                 (T["treasures"], f"{metrics.treasures_opened}/{env._initial_treasures}"),
-                 (T["potions"], f"{metrics.potions_drunk}/{env._initial_potions}"))
+        game = self.replay.game
+        metrics = game.metrics
+        cells = [
+            (TEXTS["health"], f"{game.hero_hp}/{game.PLAYER_MAX_HP}"),
+            (TEXTS["monsters"], f"{metrics.monsters_slain}/{game.initial_killable_monsters}"),
+            (TEXTS["treasures"], f"{metrics.treasures_opened}/{game.initial_treasures}"),
+            (TEXTS["potions"], f"{metrics.potions_drunk}/{game.initial_potions}"),
+        ]
+        column_width = ui.INNER // 4
         for index, (name, value) in enumerate(cells):
-            cx = x + index * (ui.INNER // 4)
-            text(screen, name, (cx, y), 11, MUTED)
-            text(screen, value, (cx, y + 16), 16, TEXT, "monobold")
+            left = x + index * column_width
+            text(screen, name, (left, y), 11, MUTED)
+            text(screen, value, (left, y + 16), 16, TEXT, "monobold")
         return y + 40
 
 
@@ -446,106 +635,55 @@ def transport_icon(screen, icon: str, center, color) -> None:
         pygame.draw.rect(screen, color, pygame.Rect(x - 5, y - 6, 4, 12))
         pygame.draw.rect(screen, color, pygame.Rect(x + 1, y - 6, 4, 12))
         return
-    left = icon in ("first", "back")
-    tip = -6 if left else 6
+    points_left = icon in ("first", "back")
+    tip = -6 if points_left else 6
     pygame.draw.polygon(screen, color, [(x + tip, y), (x - tip, y - 6), (x - tip, y + 6)])
     if icon in ("first", "last"):
-        bar = x - 8 if left else x + 6
-        pygame.draw.rect(screen, color, pygame.Rect(bar, y - 6, 2, 12))
+        bar_x = x - 8 if points_left else x + 6
+        pygame.draw.rect(screen, color, pygame.Rect(bar_x, y - 6, 2, 12))
 
 
 class HeatMode:
     def __init__(self, app: App, persona: str | None, scale: str) -> None:
         self.app = app
-        self.agent = app.sources.names().index("GP") if "GP" in app.sources.names() else 0
+        self.agent = app.sources.default_index()
         self.persona = persona or heatmap.ALL_PERSONAS
         self.scale = scale
         self.pinned = None
         self.toast: tuple[str, float] | None = None
-        self.environments: dict[str, MiniDungeon] = {}
+        self.games_by_map: dict[str, MiniDungeon] = {}
 
     @property
-    def env(self) -> MiniDungeon:
+    def game(self) -> MiniDungeon:
         name = self.app.board_map()
-        if name not in self.environments:
-            self.environments[name] = MiniDungeon(MD2_BENCHMARK_DIR / f"{name}.txt")
-        return self.environments[name]
+        if name not in self.games_by_map:
+            self.games_by_map[name] = MiniDungeon(MD2_BENCHMARK_DIR / f"{name}.txt")
+        return self.games_by_map[name]
 
     def sync(self) -> None:
         self.app.dataset(self.agent)
 
     def key(self, event) -> None:
-        back = -1 if event.mod & pygame.KMOD_SHIFT else 1
-        if event.key in heatmap.MAP_KEYS and heatmap.MAP_KEYS[event.key] < len(MAPS):
-            self.app.map_name = MAPS[heatmap.MAP_KEYS[event.key]]
+        direction = _shift_direction(event)
+        map_index = heatmap.MAP_KEYS.get(event.key)
+        if map_index is not None and map_index < len(MAPS):
+            self.app.map_name = MAPS[map_index]
         elif event.key == pygame.K_a:
-            self.agent = (self.agent + back) % len(self.app.sources.items)
+            self.agent = (self.agent + direction) % len(self.app.sources.items)
         elif event.key == pygame.K_p:
-            rows = heatmap.PERSONA_ROWS
-            self.persona = rows[(rows.index(self.persona) + back) % len(rows)]
+            self.persona = _cycled(heatmap.PERSONA_ROWS, self.persona, direction)
         elif event.key == pygame.K_s:
-            scales = heatmap.SCALES
-            self.scale = scales[(scales.index(self.scale) + back) % len(scales)]
+            self.scale = _cycled(heatmap.SCALES, self.scale, direction)
         elif event.key == pygame.K_e:
             self.export()
 
     def click(self, pos) -> None:
-        cell = heatmap.hovered_cell(pos, self.env)
+        cell = heatmap.hovered_cell(pos, self.game)
         if cell is not None:
             self.pinned = None if cell == self.pinned else cell
 
     def update(self, _: float) -> None:
         pass
-
-    def export(self) -> None:
-        folder = RESULTS_DIR / "wykresy"
-        folder.mkdir(parents=True, exist_ok=True)
-        persona = "srednia" if self.persona == heatmap.ALL_PERSONAS else self.persona
-        name = self.app.sources.names()[self.agent]
-        path = folder / f"ekran_heatmapa_{name}_{persona}_{self.app.board_map()}.png"
-        width, height = board.board_size(self.env)
-        area = pygame.Rect(board.origin[0] - board.LABEL, board.origin[1] - board.LABEL,
-                           width, height)
-        pygame.image.save(self.app.screen.subsurface(area), str(path))
-        self.toast = (T["saved"].format(file=path.name), time.monotonic() + 4)
-
-    def draw(self, screen, hits: ui.Hits, x: int, y: int) -> None:
-        env, sources = self.env, self.app.sources
-        dataset = self.app.dataset(self.agent)
-        map_name = self.app.board_map()
-        heat, games = ({}, 0) if dataset is None else heatmap.selected_paths(
-            dataset, map_name, self.persona)
-        peak = max(heat.values(), default=0.0)
-        tint = {cell: heatmap.heat_color(heatmap.normalized(value, peak, self.scale))
-                for cell, value in heat.items()}
-        hovered = heatmap.hovered_cell(pygame.mouse.get_pos(), env)
-        cursor = self.pinned or hovered
-        board.draw_board(screen, env, tint=tint, faded=True, highlight=cursor)
-        agent_name = sources.names()[self.agent]
-        persona_name = T["persona_names"][self.persona]
-        if dataset is None:
-            self.app.board_message(screen, T["error_title"],
-                                   T["error_body"].format(file=sources.items[self.agent][1]),
-                                   HP_LOSS)
-        elif not games:
-            self.app.board_message(screen, T["no_games_title"], T["no_games_body"].format(
-                agent=agent_name, persona=persona_name, map=map_name), light=True)
-
-        y = ui.picker_row(screen, hits, x, y, T["agent"], sources.names(), self.agent,
-                          self.pick_agent, "A") + 10
-        rows = heatmap.PERSONA_ROWS
-        y = ui.picker_row(screen, hits, x, y, T["persona"], [T["persona_short"][p] for p in rows],
-                          rows.index(self.persona), self.pick_persona, "P") + 10
-        scales = heatmap.SCALES
-        y = ui.picker_row(screen, hits, x, y, T["scale"], [T["scales"][s] for s in scales],
-                          scales.index(self.scale), self.pick_scale, "S") + 18
-        y = self.scale_card(screen, x, y, map_name, games, heat, peak, cursor) + 18
-        if dataset is not None:
-            self.table(screen, x, y, dataset, agent_name, map_name)
-        if self.toast and time.monotonic() < self.toast[1]:
-            text(screen, self.toast[0], (x, screen.get_height() - 18 - 26 - 22), 12, HP_GAIN)
-        ui.footer(screen, x, screen.get_height() - 18, [
-            ("[ ]", T["keys"]["map"]), ("klik", T["keys"]["tile"]), ("E", T["keys"]["export"])])
 
     def pick_agent(self, index: int) -> None:
         self.agent = index
@@ -556,42 +694,129 @@ class HeatMode:
     def pick_scale(self, index: int) -> None:
         self.scale = heatmap.SCALES[index]
 
+    def agent_name(self) -> str:
+        return self.app.sources.names()[self.agent]
+
+    def export(self) -> None:
+        folder = RESULTS_DIR / "wykresy"
+        folder.mkdir(parents=True, exist_ok=True)
+        persona = "srednia" if self.persona == heatmap.ALL_PERSONAS else self.persona
+        path = folder / f"ekran_heatmapa_{self.agent_name()}_{persona}_{self.app.board_map()}.png"
+        width, height = board.board_size(self.game)
+        area = pygame.Rect(board.origin[0] - board.LABEL, board.origin[1] - board.LABEL,
+                           width, height)
+        pygame.image.save(self.app.screen.subsurface(area), str(path))
+        self.toast = (TEXTS["saved"].format(file=path.name), time.monotonic() + TOAST_SECONDS)
+
+    def draw(self, screen, hits: ui.Hits, x: int, y: int) -> None:
+        dataset = self.app.dataset(self.agent)
+        map_name = self.app.board_map()
+        heat, games = self._heat(dataset, map_name)
+        peak = max(heat.values(), default=0.0)
+        tint = {cell: heatmap.heat_color(heatmap.normalized(value, peak, self.scale))
+                for cell, value in heat.items()}
+        hovered = heatmap.hovered_cell(pygame.mouse.get_pos(), self.game)
+        cursor = self.pinned or hovered
+        board.draw_board(screen, self.game, tint=tint, faded=True, highlight=cursor)
+        self._board_message(screen, dataset, games, map_name)
+        y = self._pickers(screen, hits, x, y) + SECTION_GAP
+        y = self.scale_card(screen, x, y, map_name, games, heat, peak, cursor) + SECTION_GAP
+        if dataset is not None:
+            self.table(screen, x, y, dataset, self.agent_name(), map_name)
+        self._toast(screen, x)
+        names = TEXTS["keys"]
+        _footer(screen, x, [
+            ("[ ]", names["map"]),
+            ("klik", names["tile"]),
+            ("E", names["export"]),
+        ])
+
+    def _heat(self, dataset, map_name: str) -> tuple[dict, int]:
+        if dataset is None:
+            return {}, 0
+        return heatmap.selected_paths(dataset, map_name, self.persona)
+
+    def _board_message(self, screen, dataset, games: int, map_name: str) -> None:
+        if dataset is None:
+            body = TEXTS["error_body"].format(file=self.app.sources.path(self.agent))
+            self.app.board_message(screen, TEXTS["error_title"], body, HP_LOSS)
+        elif not games:
+            body = TEXTS["no_games_body"].format(
+                agent=self.agent_name(), persona=TEXTS["persona_names"][self.persona],
+                map=map_name)
+            self.app.board_message(screen, TEXTS["no_games_title"], body, light=True)
+
+    def _pickers(self, screen, hits: ui.Hits, x: int, y: int) -> int:
+        personas = heatmap.PERSONA_ROWS
+        scales = heatmap.SCALES
+        y = ui.picker_row(screen, hits, x, y, TEXTS["agent"], self.app.sources.names(),
+                          self.agent, self.pick_agent, "A") + PICKER_GAP
+        persona_labels = [TEXTS["persona_short"][persona] for persona in personas]
+        y = ui.picker_row(screen, hits, x, y, TEXTS["persona"], persona_labels,
+                          personas.index(self.persona), self.pick_persona, "P") + PICKER_GAP
+        scale_labels = [TEXTS["scales"][scale] for scale in scales]
+        return ui.picker_row(screen, hits, x, y, TEXTS["scale"], scale_labels,
+                             scales.index(self.scale), self.pick_scale, "S")
+
+    def _toast(self, screen, x: int) -> None:
+        if not self.toast:
+            return
+        message, expires = self.toast
+        if time.monotonic() < expires:
+            top = screen.get_height() - ui.FOOTER_MARGIN - ui.FOOTER_ROW - 22
+            text(screen, message, (x, top), 12, HP_GAIN)
+
     def scale_card(self, screen, x, y, map_name, games, heat, peak, cursor) -> int:
         rect = pygame.Rect(x, y, ui.INNER, 120)
         ui.card(screen, rect)
-        left, width = x + 14, ui.INNER - 28
-        text(screen, T["heat_info"].format(map=map_name, games=games, cells=len(heat)),
-             (left, y + 12), 12, MUTED)
-        step = width / 10
-        for index in range(10):
-            swatch = pygame.Rect(round(left + index * step), y + 34, round(step) + 1, 12)
-            pygame.draw.rect(screen, heatmap.heat_color(index / 9), swatch)
-        text(screen, "> 0", (left, y + 52), 11, TEXT_SOFT, "mono")
-        text(screen, T["heat_scale"].format(scale=T["scales"][self.scale]),
-             (rect.centerx, y + 52), 11, MUTED, anchor="midtop")
-        text(screen, f"{peak:.1f}".replace(".", ","), (left + width, y + 52), 11, TEXT_SOFT,
-             "mono", "topright")
+        left = x + ui.CARD_PAD
+        width = ui.INNER - 2 * ui.CARD_PAD
+        info = TEXTS["heat_info"].format(map=map_name, games=games, cells=len(heat))
+        text(screen, info, (left, y + 12), 12, MUTED)
+        self._heat_ramp(screen, rect, left, width, peak)
         pygame.draw.line(screen, LINE, (left, y + 76), (left + width, y + 76))
-        text(screen, T["cursor"], (left, y + 98), 11, MUTED, anchor="midleft")
-        if cursor is None:
-            text(screen, T["cursor_hint"], (left + 52, y + 98), 12, TEXT_SOFT, anchor="midleft")
-        else:
-            label = text(screen, f"({cursor[0]}, {cursor[1]})", (left + 52, y + 98), 13, TEXT,
-                         "mono", "midleft")
-            thing = self.env.objects.get(cursor)
-            if thing:
-                text(screen, T["names"].get(thing, thing), (label.right + 10, y + 98), 13,
-                     TEXT_SOFT, anchor="midleft")
-            value = heat.get(cursor, 0.0)
-            reading = (T["per_game"].format(v=f"{value:.1f}".replace(".", ","))
-                       if value else T["unvisited"])
-            text(screen, reading, (left + width, y + 98), 13, TEXT, "monobold", "midright")
+        self._cursor_reading(screen, left, width, y + 98, heat, cursor)
         return rect.bottom
 
+    def _heat_ramp(self, screen, card: pygame.Rect, left: int, width: int, peak: float) -> None:
+        step = width / RAMP_STEPS
+        for index in range(RAMP_STEPS):
+            swatch = pygame.Rect(round(left + index * step), card.top + 34, round(step) + 1, 12)
+            pygame.draw.rect(screen, heatmap.heat_color(index / (RAMP_STEPS - 1)), swatch)
+        labels_top = card.top + 52
+        scale_name = TEXTS["scales"][self.scale]
+        text(screen, "> 0", (left, labels_top), 11, TEXT_SOFT, "mono")
+        text(screen, TEXTS["heat_scale"].format(scale=scale_name), (card.centerx, labels_top), 11,
+             MUTED, anchor="midtop")
+        text(screen, _decimal_comma(peak), (left + width, labels_top), 11, TEXT_SOFT, "mono",
+             "topright")
+
+    def _cursor_reading(self, screen, left: int, width: int, middle: int, heat: dict,
+                        cursor) -> None:
+        text(screen, TEXTS["cursor"], (left, middle), 11, MUTED, anchor="midleft")
+        value_left = left + 52
+        if cursor is None:
+            text(screen, TEXTS["cursor_hint"], (value_left, middle), 12, TEXT_SOFT,
+                 anchor="midleft")
+            return
+        coordinates = text(screen, f"({cursor[0]}, {cursor[1]})", (value_left, middle), 13, TEXT,
+                           "mono", "midleft")
+        thing = self.game.objects.get(cursor)
+        if thing:
+            text(screen, TEXTS["names"].get(thing, thing), (coordinates.right + 10, middle), 13,
+                 TEXT_SOFT, anchor="midleft")
+        visits = heat.get(cursor, 0.0)
+        if visits:
+            reading = TEXTS["per_game"].format(v=_decimal_comma(visits))
+        else:
+            reading = TEXTS["unvisited"]
+        text(screen, reading, (left + width, middle), 13, TEXT, "monobold", "midright")
+
     def table(self, screen, x: int, y: int, dataset, agent_name: str, map_name: str) -> None:
-        text(screen, T["table_title"].format(agent=agent_name, map=map_name), (x, y), 12, MUTED)
+        title = TEXTS["table_title"].format(agent=agent_name, map=map_name)
+        text(screen, title, (x, y), 12, MUTED)
         y += 24
-        columns = T["columns"]
+        columns = TEXTS["columns"]
         # prawe krawedzie kolumn: nazwa persony, piec procentow, tury (do trzech cyfr)
         edges = [x + 120 + 32 * (index + 1) for index in range(5)] + [x + ui.INNER]
         text(screen, columns[0], (x, y), 12, MUTED)
@@ -599,29 +824,43 @@ class HeatMode:
             text(screen, column, (edge, y), 12, MUTED, anchor="topright")
         y += 20
         for persona in heatmap.PERSONA_ROWS:
-            row = pygame.Rect(x - 6, y - 2, ui.INNER + 12, 26)
-            shown = persona == self.persona
-            if shown:
-                pygame.draw.rect(screen, LINE, row, border_radius=4)
-            pygame.draw.line(screen, LINE, row.topleft, row.topright)
-            color = (255, 255, 255) if shown else TEXT_SOFT
-            text(screen, T["persona_names"][persona], (x, y + 11), 12, color,
-                 "semibold" if shown else "sans", "midleft")
-            values = heatmap.stat_text(dataset, map_name, persona)
-            turns = dataset.stats.get((map_name, persona), {}).get("turns")
-            values = [*values[:5], "-" if turns is None else f"{turns:.0f}"]
-            for edge, value in zip(edges, values, strict=True):
-                text(screen, value, (edge, y + 11), 12, color, "mono", "midright")
-            y += 26
+            self._table_row(screen, x, y, edges, dataset, map_name, persona)
+            y += TABLE_ROW
+
+    def _table_row(self, screen, x: int, y: int, edges: list[int], dataset, map_name: str,
+                   persona: str) -> None:
+        row = pygame.Rect(x - 6, y - 2, ui.INNER + 12, TABLE_ROW)
+        shown = persona == self.persona
+        if shown:
+            pygame.draw.rect(screen, LINE, row, border_radius=4)
+        pygame.draw.line(screen, LINE, row.topleft, row.topright)
+        color = WHITE if shown else TEXT_SOFT
+        style = "semibold" if shown else "sans"
+        text(screen, TEXTS["persona_names"][persona], (x, y + 11), 12, color, style, "midleft")
+        for edge, value in zip(edges, _table_values(dataset, map_name, persona), strict=True):
+            text(screen, value, (edge, y + 11), 12, color, "mono", "midright")
+
+
+def _table_values(dataset, map_name: str, persona: str) -> list[str]:
+    """win i cztery metryki Tabeli II, a zamiast HP liczba tur bez czesci ulamkowej."""
+
+    values = heatmap.stat_text(dataset, map_name, persona)
+    turns = dataset.stats.get((map_name, persona), {}).get("turns")
+    return [*values[:5], "-" if turns is None else f"{turns:.0f}"]
 
 
 class App:
     def __init__(self, start: str, sources: Sources, map_name: str, play: dict, replay: dict,
                  heat: dict, fps: int) -> None:
-        self.mode_name, self.sources, self.map_name, self.fps = start, sources, map_name, fps
-        self.factories = {"play": lambda: PlayMode(self, **play),
-                          "replay": lambda: ReplayMode(self, **replay),
-                          "heat": lambda: HeatMode(self, **heat)}
+        self.mode_name = start
+        self.sources = sources
+        self.map_name = map_name
+        self.fps = fps
+        self.factories = {
+            "play": lambda: PlayMode(self, **play),
+            "replay": lambda: ReplayMode(self, **replay),
+            "heat": lambda: HeatMode(self, **heat),
+        }
         self.modes: dict[str, object] = {}
         self.screen = None
         self.hits = ui.Hits()
@@ -630,6 +869,9 @@ class App:
         if self.mode_name not in self.modes:
             self.modes[self.mode_name] = self.factories[self.mode_name]()
         return self.modes[self.mode_name]
+
+    def pick_mode(self, index: int) -> None:
+        self.mode_name = MODES[index]
 
     def board_map(self) -> str:
         """Mapa dla trybow ze sladami - tylko z benchmarku."""
@@ -641,62 +883,69 @@ class App:
         self.map_name = MAPS[(index + step) % len(MAPS)]
 
     def dataset(self, index: int) -> heatmap.Dataset | None:
-        if index not in self.sources.cache:
-            if not self.sources.available(index):
-                self.sources.cache[index] = None
-            else:
-                path = self.sources.items[index][1]
+        cache = self.sources.cache
+        if index not in cache:
+            if self.sources.available(index):
+                path = self.sources.path(index)
                 self.loading(trace_path_for(path).name)
-                self.sources.cache[index] = heatmap.load_dataset(path)
-        return self.sources.cache[index]
+                cache[index] = heatmap.load_dataset(path)
+            else:
+                cache[index] = None
+        return cache[index]
 
     def loading(self, file: str) -> None:
         if self.screen is None:
             return
-        self.board_message(self.screen, T["loading_title"], T["loading_body"].format(file=file))
+        body = TEXTS["loading_body"].format(file=file)
+        self.board_message(self.screen, TEXTS["loading_title"], body)
         pygame.display.flip()
 
     def board_message(self, screen, title: str, body: str, border=LINE, light=False) -> None:
-        panel = screen.get_width() - ui.SIDEBAR_WIDTH
-        rect = pygame.Rect(0, 0, min(330, panel - 40), 150)
-        rect.center = (panel // 2, screen.get_height() // 2)
+        board_area_width = screen.get_width() - ui.SIDEBAR_WIDTH
+        rect = pygame.Rect(0, 0, min(330, board_area_width - 40), 150)
+        rect.center = (board_area_width // 2, screen.get_height() // 2)
         ui.message_card(screen, rect, title, body, border, light)
 
-    def map_header(self, screen, hits: ui.Hits, x: int, y: int, env: MiniDungeon) -> int:
-        ui.stepper(screen, hits, pygame.Rect(x, y, ui.INNER, 36), T["map"], env.map_path.stem,
+    def map_header(self, screen, hits: ui.Hits, x: int, y: int, game: MiniDungeon) -> int:
+        name = game.map_path.stem
+        ui.stepper(screen, hits, pygame.Rect(x, y, ui.INNER, 36), TEXTS["map"], name,
                    lambda: self.step_map(-1), lambda: self.step_map(1), 16)
-        portals = len(set(board.portal_numbers(env).values()))
-        portal_text = (T["portals_0"] if not portals else T["portals_1"] if portals == 1
-                       else T["portals_n"].format(n=portals))
-        info = T["map_info"].format(w=env.width, h=env.height,
-                                    monsters=env._initial_killable_monsters,
-                                    treasures=env._initial_treasures, potions=env._initial_potions,
-                                    portals=portal_text)
-        trained = env.map_path.stem in TRAINING_MAP_NAMES
-        info += " · " + (T["map_train"] if trained else T["map_test"])
+        portal_pairs = len(set(board.portal_numbers(game).values()))
+        info = TEXTS["map_info"].format(
+            w=game.width,
+            h=game.height,
+            monsters=game.initial_killable_monsters,
+            treasures=game.initial_treasures,
+            potions=game.initial_potions,
+            portals=_portals_text(portal_pairs),
+        )
+        map_kind = TEXTS["map_train"] if name in TRAINING_MAP_NAMES else TEXTS["map_test"]
+        info += " · " + map_kind
         return ui.wrapped(screen, info, x, y + 44, ui.INNER, 12, MUTED) + 12
 
-    def layout(self, env: MiniDungeon) -> tuple[int, int]:
-        width, height = board.board_size(env)
-        panel = max(MIN_PANEL, width + 28)
-        size = (panel + ui.SIDEBAR_WIDTH, max(MIN_HEIGHT, height + 44))
-        board.place((panel - width) // 2, (size[1] - height) // 2)
-        return size
+    def layout(self, game: MiniDungeon) -> tuple[int, int]:
+        """Rozmiar okna; plansza wysrodkowana w obszarze na lewo od panelu."""
+
+        board_width, board_height = board.board_size(game)
+        board_area_width = max(MIN_BOARD_AREA_WIDTH, board_width + 28)
+        window_height = max(MIN_WINDOW_HEIGHT, board_height + 44)
+        board.place((board_area_width - board_width) // 2, (window_height - board_height) // 2)
+        return board_area_width + ui.SIDEBAR_WIDTH, window_height
 
     def run(self) -> None:
         clock = pygame.time.Clock()
-        self.screen = pygame.display.set_mode((MIN_PANEL + ui.SIDEBAR_WIDTH, MIN_HEIGHT))
+        self.screen = pygame.display.set_mode(
+            (MIN_BOARD_AREA_WIDTH + ui.SIDEBAR_WIDTH, MIN_WINDOW_HEIGHT))
         while True:
             mode = self.mode()
             mode.sync()
-            size = self.layout(mode.env)
+            size = self.layout(mode.game)
             if size != self.screen.get_size():
                 self.screen = pygame.display.set_mode(size)
-            pygame.display.set_caption(
-                f"MiniDungeons 2 · {T['tab_' + self.mode_name]} · {mode.env.map_path.stem}")
+            tab = TEXTS["tab_" + self.mode_name]
+            pygame.display.set_caption(f"MiniDungeons 2 · {tab} · {mode.game.map_path.stem}")
             for event in pygame.event.get():
-                if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN
-                                                 and event.key in (pygame.K_ESCAPE, pygame.K_q)):
+                if _is_quit(event):
                     return
                 self.handle(event)
             self.mode().update(clock.tick(self.fps) / 1000)
@@ -705,35 +954,37 @@ class App:
 
     def handle(self, event) -> None:
         if event.type == pygame.KEYDOWN:
-            if event.key in MODE_KEYS:
-                self.mode_name = MODE_KEYS[event.key]
-            elif event.key in (pygame.K_LEFTBRACKET, pygame.K_m):
-                self.step_map(-1 if event.key == pygame.K_LEFTBRACKET else 1)
-            elif event.key == pygame.K_RIGHTBRACKET:
-                self.step_map(1)
-            else:
-                self.mode().key(event)
+            self._key(event)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if not self.hits.click(event.pos):
                 self.mode().click(event.pos)
 
-    def draw(self) -> None:
-        screen, mode = self.screen, self.mode()
-        mode.sync()
-        self.layout(mode.env)
-        screen.fill(BG)
-        left = screen.get_width() - ui.SIDEBAR_WIDTH
-        pygame.draw.rect(screen, PANEL, pygame.Rect(left, 0, ui.SIDEBAR_WIDTH, screen.get_height()))
-        pygame.draw.line(screen, LINE, (left, 0), (left, screen.get_height()))
-        self.hits = ui.Hits()
-        x = left + ui.PAD
-        ui.segmented(screen, self.hits, pygame.Rect(x, 20, ui.INNER, 36),
-                     [T["tab_" + name] for name in MODES], MODES.index(self.mode_name),
-                     self.pick_mode, ["F1", "F2", "F3"])
-        mode.draw(screen, self.hits, x, 74)
+    def _key(self, event) -> None:
+        if event.key in MODE_KEYS:
+            self.mode_name = MODE_KEYS[event.key]
+        elif event.key == pygame.K_LEFTBRACKET:
+            self.step_map(-1)
+        elif event.key in (pygame.K_RIGHTBRACKET, pygame.K_m):
+            self.step_map(1)
+        else:
+            self.mode().key(event)
 
-    def pick_mode(self, index: int) -> None:
-        self.mode_name = MODES[index]
+    def draw(self) -> None:
+        screen = self.screen
+        mode = self.mode()
+        mode.sync()
+        self.layout(mode.game)
+        screen.fill(BG)
+        sidebar_left = screen.get_width() - ui.SIDEBAR_WIDTH
+        sidebar = pygame.Rect(sidebar_left, 0, ui.SIDEBAR_WIDTH, screen.get_height())
+        pygame.draw.rect(screen, PANEL, sidebar)
+        pygame.draw.line(screen, LINE, (sidebar_left, 0), (sidebar_left, screen.get_height()))
+        self.hits = ui.Hits()
+        x = sidebar_left + ui.PAD
+        tab_names = [TEXTS["tab_" + name] for name in MODES]
+        ui.segmented(screen, self.hits, pygame.Rect(x, TABS_TOP, ui.INNER, 36), tab_names,
+                     MODES.index(self.mode_name), self.pick_mode, ["F1", "F2", "F3"])
+        mode.draw(screen, self.hits, x, MODE_TOP)
 
 
 def run_app(start: str, *, results: list[Path] | None = None, map_path: Path | None = None,
@@ -741,11 +992,19 @@ def run_app(start: str, *, results: list[Path] | None = None, map_path: Path | N
             speed: float = 6.0, scale: str = "log", rules: Path | None = None,
             portal_pairs: Path | None = None, fps: int = board.FPS) -> None:
     name = map_path.stem if map_path else map_name or "map02"
-    app = App(start, Sources(results), name,
-              play={"map_path": map_path, "rules": rules, "portal_pairs": portal_pairs},
-              replay={"persona": persona if persona in PERSONA_NAMES else "runner",
-                      "trial": trial, "speed": speed},
-              heat={"persona": persona, "scale": scale}, fps=fps)
+    app = App(
+        start,
+        Sources(results),
+        name,
+        play={"map_path": map_path, "rules": rules, "portal_pairs": portal_pairs},
+        replay={
+            "persona": persona if persona in PERSONA_NAMES else "runner",
+            "trial": trial,
+            "speed": speed,
+        },
+        heat={"persona": persona, "scale": scale},
+        fps=fps,
+    )
     pygame.init()
     try:
         app.run()
@@ -754,8 +1013,6 @@ def run_app(start: str, *, results: list[Path] | None = None, map_path: Path | N
 
 
 def main(argv: list[str] | None = None) -> None:
-    import argparse
-
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--mode", choices=MODES, default="play")
     parser.add_argument("--map", default="map02", help="np. map04")
