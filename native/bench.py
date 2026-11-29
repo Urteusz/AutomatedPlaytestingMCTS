@@ -22,16 +22,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mdnative  # noqa: E402
 
 from minidungeons.domain.gp_fitness import evaluate_playthrough as py_evaluate  # noqa: E402
+from minidungeons.domain.selection_policy import load_tree_policies  # noqa: E402
 
 MAPS = ("map01", "map02", "map03", "map04", "map07", "map10")
-FORMULAS = {
-    "runner": "6.235*ST*PE*PE*(PE + 1) + Rbar*(1 - HL)",
-    "monster_killer": "4*MS*PE*(MS + 2*HL*(PE - IC))",
-    "treasure_collector": "2*PD + 2*MS + TO + 3*Rbar + ST + PE + 0.19",
-    "completionist": "ST*MS*(ST*ST*MS + IC) + Rbar - TO + IC - PE + 2*ST*PE*(ST*MS + 1)",
+FORMULAS = load_tree_policies()["policies"]  # eq. 6-9 z artykulu
+CONVENTIONS = {
+    "pe_mode": "normalized",
+    "utility_pe": "normalized",
+    "ic_mode": "mean3",
+    "fallback": "visits",
 }
-CONVENTIONS = dict(pe_mode="normalized", utility_pe="normalized", ic_mode="mean3",
-                   fallback="visits")
 
 # zmierzone w projekcie: 12 uruchomien GP = 14,6 h, 60 000 partii na uruchomienie
 RUNS_IN_FULL_EVOLUTION = 12

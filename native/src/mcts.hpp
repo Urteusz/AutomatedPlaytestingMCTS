@@ -129,6 +129,7 @@ struct Outcome {
     Metrics metrics;
     double hero_hp = 0.0;
     long long iterations = 0;
+    long long model_steps = 0;  // wywolania step() modelu przy budowie drzewa
     bool from_tree = false;
     std::vector<ActionCode> sequence;
 };
@@ -144,14 +145,17 @@ public:
         make_node(env_, -1, -1);
     }
 
-    Outcome play_single_tree(long long max_iterations, double time_limit_s, int fallback) {
+    Outcome play_single_tree(long long max_iterations, double time_limit_s, int fallback,
+                             long long max_steps = 0) {
         PyRandom rng(static_cast<std::uint64_t>(seed_));
         std::vector<ActionCode> winning;
         bool has_winning = false;
-        long long iterations = build_tree(rng, max_iterations, time_limit_s, winning, has_winning);
+        long long iterations =
+            build_tree(rng, max_iterations, time_limit_s, max_steps, winning, has_winning);
 
         Outcome outcome;
         outcome.iterations = iterations;
+        outcome.model_steps = model_steps_;
         outcome.from_tree = has_winning;
         outcome.sequence = has_winning ? winning : fallback_sequence(fallback);
         for (ActionCode action : outcome.sequence) {
@@ -176,6 +180,7 @@ private:
     State env_;
     std::vector<Node> nodes_;
     int seed_ = 0;
+    long long model_steps_ = 0;
 
     int make_node(const State& state, int parent, ActionCode action) {
         nodes_.emplace_back();
@@ -240,6 +245,7 @@ private:
         node.untried_count -= 1;
         State child_state = node.env;
         child_state.step(chosen);
+        model_steps_ += 1;
         int child_index = make_node(child_state, node_index, chosen);
         // uwaga: `node` moze byc uniewaznione przez realokacje w make_node
         Node& parent = nodes_[node_index];
@@ -254,6 +260,7 @@ private:
             int count = sim.legal_actions(legal);
             if (count == 0) break;
             sim.step(legal[rng.randbelow(static_cast<std::uint32_t>(count))]);
+            model_steps_ += 1;
         }
         terminal_values(sim, conventions_, terminals);
         value = utility(sim, persona_, conventions_);
@@ -296,7 +303,8 @@ private:
     }
 
     long long build_tree(PyRandom& rng, long long max_iterations, double time_limit_s,
-                         std::vector<ActionCode>& winning, bool& has_winning) {
+                         long long max_steps, std::vector<ActionCode>& winning,
+                         bool& has_winning) {
         long long iterations = 0;
         auto start = std::chrono::steady_clock::now();
         while (!nodes_[0].exhausted) {
@@ -305,6 +313,7 @@ private:
                 if (elapsed.count() >= time_limit_s) break;
             }
             if (max_iterations > 0 && iterations >= max_iterations) break;
+            if (max_steps > 0 && model_steps_ >= max_steps) break;
             iterations += 1;
             int node_index = iterate(rng);
             const Node& node = nodes_[node_index];

@@ -77,7 +77,8 @@ std::shared_ptr<Level> make_level(const std::vector<std::string>& rows,
 py::dict evaluate(const std::shared_ptr<Level>& level, const std::string& formula,
                   const std::vector<std::pair<int, double>>& weights, double death_penalty,
                   int core_metric, int seed, long long max_iterations, double time_limit_s,
-                  int pe_mode, int utility_pe, int ic_mode, int fallback, int policy_kind) {
+                  int pe_mode, int utility_pe, int ic_mode, int fallback, int policy_kind,
+                  long long max_steps) {
     Program program = Parser::compile(formula);
     PersonaSpec persona;
     persona.weights = weights;
@@ -94,7 +95,7 @@ py::dict evaluate(const std::shared_ptr<Level>& level, const std::string& formul
     tree.set_seed(seed);
     {
         py::gil_scoped_release release;  // pula procesow tego nie potrzebuje, watki tak
-        outcome = tree.play_single_tree(max_iterations, time_limit_s, fallback);
+        outcome = tree.play_single_tree(max_iterations, time_limit_s, fallback, max_steps);
     }
     final_state = &tree.env();
 
@@ -104,6 +105,7 @@ py::dict evaluate(const std::shared_ptr<Level>& level, const std::string& formul
     result["win"] = outcome.metrics.reached_exit ? 1 : 0;
     result["died"] = outcome.metrics.died ? 1 : 0;
     result["iterations"] = outcome.iterations;
+    result["model_steps"] = outcome.model_steps;
     result["from_tree"] = outcome.from_tree;
     result["nodes"] = static_cast<long long>(tree.node_count());
     result["steps"] = outcome.metrics.steps;
@@ -191,7 +193,7 @@ PYBIND11_MODULE(md2native, module) {
                py::arg("death_penalty"), py::arg("core_metric"), py::arg("seed"),
                py::arg("max_iterations"), py::arg("time_limit_s"), py::arg("pe_mode"),
                py::arg("utility_pe"), py::arg("ic_mode"), py::arg("fallback"),
-               py::arg("policy_kind") = 0);
+               py::arg("policy_kind") = 0, py::arg("max_steps") = 0);
     module.def("replay", &replay, py::arg("level"), py::arg("actions"), py::arg("ic_mode") = 0,
                py::arg("utility_pe") = 0);
     module.def("random_probe", &random_probe, py::arg("seed"), py::arg("bound"), py::arg("count"));

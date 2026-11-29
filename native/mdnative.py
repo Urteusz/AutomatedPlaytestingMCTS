@@ -13,15 +13,20 @@ strata. W Pythonie ten sam koszt placi kazde `MiniDungeon(map_path)`.
 from __future__ import annotations
 
 import json
+import sys
 from functools import lru_cache
 from pathlib import Path
 
 import md2native
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from minidungeons.domain.engine import read_map  # noqa: E402
+
 RULES_PATH = PROJECT_ROOT / "data" / "rules" / "md2_rules.json"
 PERSONAS_PATH = PROJECT_ROOT / "data" / "rules" / "personas.json"
-PORTALS_PATH = PROJECT_ROOT / "data" / "maps" / "md2" / "benchmark" / "portal_pairs.json"
 
 PE_MODES = {"binary": 0, "normalized": 1, "manhattan": 2, "graded": 3}
 UTILITY_PE = {"binary": 0, "normalized": 1, "manhattan": 2}
@@ -32,11 +37,23 @@ DIRECTIONS = {"N": 0, "E": 1, "S": 2, "W": 3}
 LOS_GEOMETRY = {"axis4": 0, "axis8": 1, "raycast": 2}
 LOS_DISTANCE = {"chebyshev": 0, "manhattan": 1}
 
+# indeksy metryk w module C++
 METRIC_IDS = {
-    "proximity_to_exit": 0, "steps": 1, "monster_ratio": 2, "treasure_ratio": 3,
-    "potion_ratio": 4, "interactive_ratio": 5, "health_left": 6, "turns": 7,
-    "javelins": 8, "teleports": 9, "traps": 10, "minitaur_knockouts": 11,
-    "reached_exit": 12, "died": 13, "interactive_non_monster_ratio": 14,
+    "proximity_to_exit": 0,
+    "steps": 1,
+    "monster_ratio": 2,
+    "treasure_ratio": 3,
+    "potion_ratio": 4,
+    "interactive_ratio": 5,
+    "health_left": 6,
+    "turns": 7,
+    "javelins": 8,
+    "teleports": 9,
+    "traps": 10,
+    "minitaur_knockouts": 11,
+    "reached_exit": 12,
+    "died": 13,
+    "interactive_non_monster_ratio": 14,
 }
 
 # ta sama tabela co `gp_fitness.CORE_METRIC`
@@ -95,17 +112,11 @@ def persona_spec(persona: str) -> tuple[list[tuple[int, float]], float, int]:
 
 @lru_cache(maxsize=64)
 def level_for(map_path: str, pe_portals: str = "on"):
-    path = Path(map_path).resolve()
-    lines = path.read_text(encoding="utf-8").splitlines()
-    rows = [line.rstrip("\r\n") for line in lines if line.strip()]
-    portal_pairs: list[list[int]] = []
-    if PORTALS_PATH.exists():
-        data = json.loads(PORTALS_PATH.read_text(encoding="utf-8"))
-        for pair in data.get("maps", {}).get(path.stem, []):
-            if len(pair) == 2:
-                portal_pairs.append([pair[0][0], pair[0][1], pair[1][0], pair[1][1]])
+    """Poziom z pliku albo `genN` - mapy czyta `engine.read_map`, jak silnik Pythona."""
+
+    rows, pairs = read_map(map_path)
     rules = dict(_rules_dict(), pe_portals=pe_portals == "on")
-    return md2native.make_level(rows, portal_pairs, rules)
+    return md2native.make_level(rows, [[*first, *second] for first, second in pairs], rules)
 
 
 def evaluate_playthrough(
@@ -121,10 +132,12 @@ def evaluate_playthrough(
     pe_portals: str = "on",
     time_limit_s: float | None = None,
     policy: str = "evolved",
+    max_steps: int | None = None,
 ) -> dict:
     """Zamiennik `domain.gp_fitness.evaluate_playthrough` - te same argumenty i klucze.
 
     `policy="ucb1"` wlacza UCB1 z c = sqrt(2) zamiast formuly; `formula` jest wtedy ignorowana.
+    `max_steps` to budzet w wywolaniach `step` modelu (jak `MonteCarloTreeSearch.model_steps`).
     """
 
     weights, death_penalty, core_metric = persona_spec(persona)
@@ -133,7 +146,7 @@ def evaluate_playthrough(
         int(max_iterations) if max_iterations else 0,
         float(time_limit_s) if time_limit_s else 0.0,
         PE_MODES[pe_mode], UTILITY_PE[utility_pe], IC_MODES[ic_mode], FALLBACKS[fallback],
-        POLICIES[policy],
+        POLICIES[policy], int(max_steps) if max_steps else 0,
     )
     result["formula"] = formula
     result["map"] = Path(map_path).stem

@@ -23,10 +23,8 @@ HERE = os.path.abspath(os.path.dirname(__file__))
 
 if sys.platform == "win32":
     compile_args = ["/O2", "/std:c++17", "/EHsc", "/W3"]
-    link_args: list[str] = []
 else:
     compile_args = ["-O3", "-std=c++17", "-fno-math-errno", "-Wall"]
-    link_args = []
 
 setup(
     name="md2native",
@@ -45,7 +43,6 @@ setup(
             ],
             language="c++",
             extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     ],
 )
