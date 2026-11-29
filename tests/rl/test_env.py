@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import random
 import unittest
+from unittest import mock
 
 import numpy as np
 
-# `rl/env.py` importuje `minidungeons.*`; porownania z konwencja MCTS musza isc
-# przez te sama kopie modulu, bo `gp_fitness` podmienia atrybuty klasy silnika.
-from minidungeons.domain import gp_fitness
-from minidungeons.domain.engine import Action, MiniDungeon
+# `rl/env.py` importuje `minidungeons.*`, wiec testy uzywaja tej samej kopii modulu
+from minidungeons.domain.engine import Action, Conventions, MiniDungeon
 from minidungeons.domain.personas import PERSONA_NAMES, utility
 from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR
 from minidungeons.rl.env import (
@@ -18,6 +17,7 @@ from minidungeons.rl.env import (
     SYMMETRIES,
     MiniDungeonsEnv,
     _load_level,
+    _proximity,
 )
 
 ALL_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
@@ -85,7 +85,8 @@ class ObservationTests(unittest.TestCase):
                 blocked = env.env.terrain[cell[0]][cell[1]] == "#"
                 self.assertEqual(observation[(wall, *seen)], 255 if blocked else 0, name)
                 if not blocked:
-                    expected = int(env._proximity(cell, env._level(name)[2]) * 255)
+                    level = env._level(name)
+                    expected = int(_proximity(cell, level.distances, level.span) * 255)
                     self.assertEqual(observation[(proximity, *seen)], expected, name)
 
     def test_outside_the_map_is_wall_in_the_ego_view(self) -> None:
@@ -139,10 +140,6 @@ class ActionTests(unittest.TestCase):
 
 
 class RewardTests(unittest.TestCase):
-    def tearDown(self) -> None:
-        gp_fitness._configure_conventions("binary", "combined")
-        gp_fitness._configure_pe_portals("on")
-
     def test_rewards_sum_to_the_utility_gain(self) -> None:
         env = MiniDungeonsEnv("completionist", maps=("map02",), max_steps=10_000)
         env.reset()
@@ -199,15 +196,23 @@ class RewardTests(unittest.TestCase):
                 env.reset()
                 played = random_walk(env, seed=7, length=80)
 
-                gp_fitness._configure_conventions("normalized", "mean3")
-                gp_fitness._configure_pe_portals(pe_portals)
-                reference = MiniDungeon(MD2_BENCHMARK_DIR / "map01.txt")
+                conventions = Conventions("normalized", "mean3", pe_portals)
+                reference = MiniDungeon(MD2_BENCHMARK_DIR / "map01.txt", conventions=conventions)
                 for action in played:
                     reference.step(action)
                 self.assertAlmostEqual(
                     env.utility(), utility(persona, reference), places=12,
                     msg=f"{persona} pe_portals={pe_portals}",
                 )
+
+    def test_defaults_are_the_standard_conventions(self) -> None:
+        """Regresja: PPO uczylo sie domyslnie z PE przez portale, a MCTS liczy bez nich."""
+
+        from minidungeons.domain.md2_search import STANDARD
+
+        env = MiniDungeonsEnv("runner")
+        self.assertEqual((env.pe_portals, env.ic_mode),
+                         (STANDARD["pe_portals"], STANDARD["ic_mode"]))
 
     def test_portals_change_the_proximity_channel(self) -> None:
         on_env = MiniDungeonsEnv("runner", maps=("map01",), pe_portals="on")
@@ -238,8 +243,8 @@ class AugmentTests(unittest.TestCase):
             plain = _load_level(name)
             for symmetry in SYMMETRIES[1:]:
                 level = _load_level(f"{name}:{symmetry}")
-                plain_d = gp_fitness.exit_distances(plain, "on")
-                level_d = gp_fitness.exit_distances(level, "on")
+                plain_d = plain.distances_to_exit(through_portals=True)
+                level_d = level.distances_to_exit(through_portals=True)
                 self.assertEqual(sorted(plain_d.values()), sorted(level_d.values()),
                                  f"{name}:{symmetry}")
                 self.assertEqual(len(plain.portal_links), len(level.portal_links))
@@ -350,8 +355,6 @@ class CompassTests(unittest.TestCase):
 
 class ShieldTests(unittest.TestCase):
     def test_shield_masks_only_deadly_actions(self) -> None:
-        from minidungeons.rl.env import _survives
-
         for name in ALL_MAPS:
             env = MiniDungeonsEnv("monster_killer", maps=(name,), shield=2)
             plain = MiniDungeonsEnv("monster_killer", maps=(name,))
@@ -360,7 +363,7 @@ class ShieldTests(unittest.TestCase):
             rng = random.Random(name)
             for _ in range(200):
                 legal = np.flatnonzero(plain.action_masks())
-                safe = [index for index in legal if _survives(env._child(int(index)), 1)]
+                safe = [index for index in legal if env._survives(env._child(int(index)), 1)]
                 expected = set(safe) if safe else set(legal)
                 self.assertEqual(set(np.flatnonzero(env.action_masks())), expected)
                 action = int(rng.choice(sorted(expected)))
@@ -368,6 +371,37 @@ class ShieldTests(unittest.TestCase):
                 plain.step(action)
                 if first[2] or first[3]:
                     break
+
+    def test_model_steps_count_every_lookahead_but_not_the_move(self) -> None:
+        """Licznik = wszystkie `step` silnika poza ruchami partii."""
+
+        calls = 0
+        original = MiniDungeon.step
+
+        def counted(game, action):
+            nonlocal calls
+            calls += 1
+            return original(game, action)
+
+        plain = MiniDungeonsEnv("runner", maps=("map01",))
+        plain.reset(seed=0)
+        plain.step(int(np.flatnonzero(plain.action_masks())[0]))
+        self.assertEqual(plain.model_steps, 0)
+        for options in ({"shield": 2}, {"max_wait": 4}, {"shield": 2, "max_wait": 4}):
+            env = MiniDungeonsEnv("monster_killer", maps=("map01",), **options)
+            calls = 0
+            with mock.patch.object(MiniDungeon, "step", counted):
+                env.reset(seed=0)
+                turns = 0
+                done = False
+                while not done and turns < 60:
+                    _, _, terminated, truncated, info = env.step(
+                        int(np.flatnonzero(env.action_masks())[0]))
+                    done = terminated or truncated
+                    turns += 1
+            self.assertGreater(env.model_steps, 0)
+            self.assertEqual(env.model_steps, calls - turns)
+            self.assertEqual(info["model_steps"], env.model_steps)
 
     def test_shield_is_off_by_default(self) -> None:
         env = MiniDungeonsEnv("runner", maps=("map04",))

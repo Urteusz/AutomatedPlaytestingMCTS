@@ -1,6 +1,7 @@
 """Ocena wytrenowanych modeli PPO w protokole MCTS: 11 map x `--trials` prob na persone.
 
-CSV ma schemat `ucb1_bfs.csv` (plus `decision_ms`), obok idzie `*_paths.jsonl`,
+CSV ma schemat `ucb1_bfs.csv` (plus `decision_ms` i `model_steps` - kroki modelu gry
+zuzyte przez tarcze i maske petli, waluta budzetu wspolna z MCTS), obok idzie `*_paths.jsonl`,
 wiec wynik wchodzi do Tabeli II i do `frontend/heatmap.py` bez zmian w tamtym kodzie.
 Akcje sa probkowane z polityki (seed = proba), bo argmax dalby 50 identycznych partii.
 `--deterministic` gra argmaxem (gra jest deterministyczna, wiec wszystkie proby na mapie
@@ -27,15 +28,29 @@ from minidungeons.domain.personas import PERSONA_NAMES
 from minidungeons.infrastructure.paths import RESULTS_DIR
 from minidungeons.infrastructure.traces import trace_path_for, trace_record, write_trace
 from minidungeons.rl.env import MiniDungeonsEnv
-from minidungeons.rl.train import env_options
+from minidungeons.rl.train import ALL_MAPS, env_options
 
-ALL_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
-FIELDS = ("persona", "map", "trial", "search_policy", "win", "died", "turns", "steps",
-          "health_left", "monster_ratio", "potion_ratio", "treasure_ratio",
-          "interactive_ratio", "iterations", "time_sec", "decision_ms")
+FIELDS = (
+    "persona",
+    "map",
+    "trial",
+    "search_policy",
+    "win",
+    "died",
+    "turns",
+    "steps",
+    "health_left",
+    "monster_ratio",
+    "potion_ratio",
+    "treasure_ratio",
+    "interactive_ratio",
+    "iterations",
+    "model_steps",
+    "time_sec",
+    "decision_ms",
+)
 
-
-Job = tuple[str, str, int, int | None, bool]
+Job = tuple[str, str, int, int | None, bool]  # wariant, persona, proby, tarcza, argmax
 
 
 def evaluate_persona(job: Job) -> tuple[list[dict], list[dict]]:
@@ -49,46 +64,73 @@ def evaluate_persona(job: Job) -> tuple[list[dict], list[dict]]:
     if shield is not None:
         options["shield"] = shield
     env = MiniDungeonsEnv(persona, ALL_MAPS, **options)
-    max_wait = options["max_wait"]
-    label = (f"{variant};pe=normalized;pe_portals={options['pe_portals']};ic=mean3"
-             f";max_steps={options['max_steps']}"
-             f";max_wait={'off' if max_wait is None else max_wait}"
-             f";shield={options.get('shield', 0)}"
-             f";actions={'argmax' if deterministic else 'sample'}")
-    rows, traces = [], []
+    label = policy_label(variant, options, deterministic)
+    rows = []
+    traces = []
     for map_name in ALL_MAPS:
         for trial in range(trials):
-            torch.manual_seed(trial)
-            observation, info = env.reset(seed=trial, options={"map": map_name})
-            actions, path = [], [env.env.hero_position]
-            thinking = 0.0
-            done = False
-            while not done:
-                started = time.perf_counter()
-                index, _ = model.predict(observation, action_masks=env.action_masks(),
-                                         deterministic=deterministic)
-                thinking += time.perf_counter() - started
-                actions.append(env.decode(int(index)))
-                observation, _, terminated, truncated, info = env.step(int(index))
-                path.append(env.env.hero_position)
-                done = terminated or truncated
-            metrics = info["metrics"]
-            ratios = [float(metrics[key]) for key in ("monster_ratio", "potion_ratio",
-                                                      "treasure_ratio")]
-            decisions = len(actions)
-            rows.append({
-                "persona": persona, "map": map_name, "trial": trial, "search_policy": label,
-                "win": int(info["win"]), "died": int(info["died"]), "turns": info["turns"],
-                "steps": metrics["steps"], "health_left": metrics["health_left"],
-                "monster_ratio": round(ratios[0], 3), "potion_ratio": round(ratios[1], 3),
-                "treasure_ratio": round(ratios[2], 3),
-                "interactive_ratio": round(sum(ratios) / 3, 3),
-                "iterations": decisions, "time_sec": round(thinking, 4),
-                "decision_ms": round(1000 * thinking / max(decisions, 1), 4),
-            })
+            row, actions, path = play_trial(model, env, map_name, trial, deterministic)
+            rows.append({"persona": persona, "map": map_name, "trial": trial,
+                         "search_policy": label, **row})
             traces.append(trace_record(persona=persona, map_name=map_name, trial=trial,
                                        actions=actions, path=path, from_tree=None))
     return rows, traces
+
+
+def policy_label(variant: str, options: dict, deterministic: bool) -> str:
+    """Kolumna `search_policy`: wariant i konwencje, jak w ramionach MCTS."""
+
+    max_wait = options["max_wait"]
+    return (
+        f"{variant};pe=normalized;pe_portals={options['pe_portals']};ic=mean3"
+        f";max_steps={options['max_steps']}"
+        f";max_wait={'off' if max_wait is None else max_wait}"
+        f";shield={options.get('shield', 0)}"
+        f";actions={'argmax' if deterministic else 'sample'}"
+    )
+
+
+def play_trial(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str, trial: int,
+                deterministic: bool) -> tuple[dict, list, list]:
+    """Jedna partia: kolumny CSV od `win`, akcje i sciezka bohatera."""
+
+    torch.manual_seed(trial)
+    lookahead = env.model_steps
+    observation, info = env.reset(seed=trial, options={"map": map_name})
+    actions = []
+    path = [env.env.hero_position]
+    thinking = 0.0
+    done = False
+    while not done:
+        started = time.perf_counter()
+        index, _ = model.predict(observation, action_masks=env.action_masks(),
+                                 deterministic=deterministic)
+        thinking += time.perf_counter() - started
+        actions.append(env.decode(int(index)))
+        observation, _, terminated, truncated, info = env.step(int(index))
+        path.append(env.env.hero_position)
+        done = terminated or truncated
+    metrics = info["metrics"]
+    monster = float(metrics["monster_ratio"])
+    potion = float(metrics["potion_ratio"])
+    treasure = float(metrics["treasure_ratio"])
+    decisions = len(actions)
+    row = {
+        "win": int(info["win"]),
+        "died": int(info["died"]),
+        "turns": info["turns"],
+        "steps": metrics["steps"],
+        "health_left": metrics["health_left"],
+        "monster_ratio": round(monster, 3),
+        "potion_ratio": round(potion, 3),
+        "treasure_ratio": round(treasure, 3),
+        "interactive_ratio": round((monster + potion + treasure) / 3, 3),
+        "iterations": decisions,
+        "model_steps": env.model_steps - lookahead,
+        "time_sec": round(thinking, 4),
+        "decision_ms": round(1000 * thinking / max(decisions, 1), 4),
+    }
+    return row, actions, path
 
 
 def main() -> None:

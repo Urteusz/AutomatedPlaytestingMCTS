@@ -29,18 +29,30 @@ from gymnasium import spaces
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-from stable_baselines3.common.vec_env import SubprocVecEnv, VecEnvWrapper, VecNormalize
+from stable_baselines3.common.vec_env import SubprocVecEnv, VecEnv, VecEnvWrapper, VecNormalize
 from torch import nn
 
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
+from minidungeons.domain.md2_search import STANDARD
 from minidungeons.domain.personas import PERSONA_NAMES
 from minidungeons.infrastructure.paths import RESULTS_DIR
 from minidungeons.rl.env import RADIUS, MiniDungeonsEnv
 from minidungeons.rl.worker import serve
 
 ALL_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
-CURVE_FIELDS = ("timesteps", "seconds", "map", "win", "died", "utility", "turns",
-                "monster_ratio", "potion_ratio", "treasure_ratio")
+CURVE_FIELDS = (
+    "timesteps",
+    "seconds",
+    "map",
+    "win",
+    "died",
+    "utility",
+    "turns",
+    "monster_ratio",
+    "potion_ratio",
+    "treasure_ratio",
+)
+GAMMA = 0.995
 
 
 class EgoCNN(BaseFeaturesExtractor):
@@ -53,16 +65,20 @@ class EgoCNN(BaseFeaturesExtractor):
         super().__init__(observation_space, features_dim)
         channels = observation_space.shape[0]
         self.net = nn.Sequential(
-            nn.Conv2d(channels, 32, 3, padding=1), nn.ReLU(),
-            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
-            nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(),
-            nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(channels, 32, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, 3, stride=2, padding=1),
+            nn.ReLU(),
             nn.Flatten(),
         )
         with torch.no_grad():
-            size = self.net(torch.zeros(1, *observation_space.shape)).shape[1]
-        size += channels * (2 * self.LOCAL + 1) ** 2
-        self.head = nn.Sequential(nn.Linear(size, features_dim), nn.ReLU())
+            conv_size = self.net(torch.zeros(1, *observation_space.shape)).shape[1]
+        local_size = channels * (2 * self.LOCAL + 1) ** 2
+        self.head = nn.Sequential(nn.Linear(conv_size + local_size, features_dim), nn.ReLU())
 
     def forward(self, observations: torch.Tensor) -> torch.Tensor:
         near = slice(RADIUS - self.LOCAL, RADIUS + self.LOCAL + 1)
@@ -75,7 +91,8 @@ class LightSubprocVecEnv(SubprocVecEnv):
     glowny (ten plik, a z nim torch), wiec na czas startu procesow jest on ukryty."""
 
     def __init__(self, env_fns: list[Callable[[], MiniDungeonsEnv]]) -> None:
-        self.waiting, self.closed = False, False
+        self.waiting = False
+        self.closed = False
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # bufory na watek: ~0,4 GB na proces
         ctx = mp.get_context("spawn")
         self.remotes, self.work_remotes = zip(*[ctx.Pipe() for _ in env_fns], strict=True)
@@ -111,6 +128,7 @@ class InfoMasks(VecEnvWrapper):
     def step_wait(self):
         observations, rewards, dones, infos = self.venv.step_wait()
         resets = self.venv.reset_infos
+        # po koncu epizodu proces juz zresetowal srodowisko, wiec maska jest w reset_info
         self.masks = [(reset if done else info)["action_mask"]
                       for info, reset, done in zip(infos, resets, dones, strict=True)]
         return observations, rewards, dones, infos
@@ -130,6 +148,8 @@ def env_options(model_dir: Path) -> dict:
 
 
 def play(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str) -> dict:
+    """Jedna partia argmaxem; wiersz `curve.csv` bez kolumn czasu."""
+
     observation, info = env.reset(options={"map": map_name})
     done = False
     while not done:
@@ -138,22 +158,36 @@ def play(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str) -> dict:
         done = terminated or truncated
     metrics = info["metrics"]
     return {
-        "map": map_name, "win": int(info["win"]), "died": int(info["died"]),
-        "utility": env.utility(), "turns": info["turns"],
-        "monster_ratio": metrics["monster_ratio"], "potion_ratio": metrics["potion_ratio"],
+        "map": map_name,
+        "win": int(info["win"]),
+        "died": int(info["died"]),
+        "utility": env.utility(),
+        "turns": info["turns"],
+        "monster_ratio": metrics["monster_ratio"],
+        "potion_ratio": metrics["potion_ratio"],
         "treasure_ratio": metrics["treasure_ratio"],
     }
+
+
+def _mean(rows: list[dict], key: str) -> float:
+    return sum(row[key] for row in rows) / len(rows)
 
 
 class CurveCallback(BaseCallback):
     def __init__(self, env: MiniDungeonsEnv, every: int, path: Path) -> None:
         super().__init__()
-        self.env, self.every, self.path = env, every, path
+        self.env = env
+        self.every = every
+        self.path = path
         self.next_eval = 0
         self.started = time.perf_counter()
         self.best_path = path.parent / "best.json"
-        self.best = (json.loads(self.best_path.read_text(encoding="utf-8"))["train_utility"]
-                     if self.best_path.exists() else float("-inf"))
+        self.best = self._load_best()
+
+    def _load_best(self) -> float:
+        if not self.best_path.exists():
+            return float("-inf")
+        return json.loads(self.best_path.read_text(encoding="utf-8"))["train_utility"]
 
     def _on_step(self) -> bool:
         if self.num_timesteps >= self.next_eval:
@@ -163,6 +197,14 @@ class CurveCallback(BaseCallback):
 
     def evaluate(self) -> None:
         rows = [play(self.model, self.env, name) for name in ALL_MAPS]
+        self._append_curve(rows)
+        train = [row for row in rows if row["map"] in self.env.map_names]
+        self._save_checkpoints(_mean(train, "utility"))
+        for label, subset in (("train", train), ("all", rows)):
+            for key in ("win", "utility", "died"):
+                self.logger.record(f"eval_{label}/{key}", _mean(subset, key))
+
+    def _append_curve(self, rows: list[dict]) -> None:
         elapsed = round(time.perf_counter() - self.started, 1)
         new_file = not self.path.exists()
         with self.path.open("a", newline="", encoding="utf-8") as handle:
@@ -171,31 +213,28 @@ class CurveCallback(BaseCallback):
                 writer.writeheader()
             for row in rows:
                 writer.writerow({"timesteps": self.num_timesteps, "seconds": elapsed, **row})
-        train = [row for row in rows if row["map"] in self.env.map_names]
-        score = sum(row["utility"] for row in train) / len(train)
+
+    def _save_checkpoints(self, train_utility: float) -> None:
         self.model.save(self.path.parent / "model_last")
-        if score >= self.best:
-            self.best = score
+        if train_utility >= self.best:
+            self.best = train_utility
             self.model.save(self.path.parent / "model")
-            self.best_path.write_text(json.dumps(
-                {"timesteps": self.num_timesteps, "train_utility": score}), encoding="utf-8")
-        for label, subset in (("train", train), ("all", rows)):
-            for key in ("win", "utility", "died"):
-                self.logger.record(f"eval_{label}/{key}", sum(r[key] for r in subset) / len(subset))
+            best = {"timesteps": self.num_timesteps, "train_utility": train_utility}
+            self.best_path.write_text(json.dumps(best), encoding="utf-8")
 
 
 def _max_wait(value: str) -> int | None:
     return None if value == "off" else int(value)
 
 
-def main() -> None:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--persona", choices=PERSONA_NAMES, required=True)
     parser.add_argument("--timesteps", type=int, default=5_000_000)
     parser.add_argument("--envs", type=int, default=12)
     parser.add_argument("--eval-every", type=int, default=100_000)
     parser.add_argument("--max-steps", type=int, default=500)
-    parser.add_argument("--pe-portals", choices=("on", "off"), default="on")
+    parser.add_argument("--pe-portals", choices=("on", "off"), default=STANDARD["pe_portals"])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--win-bonus", type=float, default=1.0)
@@ -213,42 +252,66 @@ def main() -> None:
     parser.add_argument("--compass", action="store_true",
                         help="kanaly odleglosci do potworow, skarbow i mikstur")
     parser.add_argument("--generated", type=float, default=0.0,
-                        help="udzial map z rl/mapgen.py w treningu (0-1)")
+                        help="udzial map z domain/mapgen.py w treningu (0-1)")
     parser.add_argument("--maps", nargs="+", default=list(TRAINING_MAP_NAMES),
                         help="mapy treningowe; domyslnie 6 map fitnessu GP")
     parser.add_argument("--resume", action="store_true",
                         help="dotrenuj model_last.zip (albo model.zip starszych runow)")
     parser.add_argument("--out", type=Path, default=RESULTS_DIR / "ppo")
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def _checkpoint_to_resume(out: Path) -> Path | None:
+    candidates = (out / "model_last.zip", out / "model.zip")
+    return next((path for path in candidates if path.exists()), None)
+
+
+def _make_model(args: argparse.Namespace, vec_env: VecEnv, out: Path,
+                previous: Path | None) -> MaskablePPO:
+    if previous is not None:
+        return MaskablePPO.load(previous, env=vec_env, device=args.device,
+                                tensorboard_log=str(out / "tb"))
+    return MaskablePPO(
+        "CnnPolicy",
+        vec_env,
+        seed=args.seed,
+        device=args.device,
+        verbose=0,
+        n_steps=512,
+        batch_size=1024,
+        n_epochs=4,
+        gamma=GAMMA,
+        ent_coef=args.ent_coef,
+        policy_kwargs={"features_extractor_class": EgoCNN, "normalize_images": True},
+        tensorboard_log=str(out / "tb"),
+    )
+
+
+def main() -> None:
+    args = _parse_args()
     out = args.out / args.persona
     out.mkdir(parents=True, exist_ok=True)
-    options = dict(max_steps=args.max_steps, pe_portals=args.pe_portals,
-                   win_bonus=args.win_bonus, bonus=args.bonus, max_wait=args.max_wait,
-                   shield=args.shield, compass=args.compass,
-                   generated=args.generated)
+    options = {
+        "max_steps": args.max_steps,
+        "pe_portals": args.pe_portals,
+        "win_bonus": args.win_bonus,
+        "bonus": args.bonus,
+        "max_wait": args.max_wait,
+        "shield": args.shield,
+        "compass": args.compass,
+        "generated": args.generated,
+    }
     (out / "config.json").write_text(json.dumps(options, indent=2), encoding="utf-8")
     (out / "maps.json").write_text(json.dumps(args.maps), encoding="utf-8")
 
-    vec_env = InfoMasks(LightSubprocVecEnv(
-        [partial(MiniDungeonsEnv, args.persona, tuple(args.maps), augment=args.augment, **options)]
-        * args.envs))
+    maps = tuple(args.maps)
+    make_env = partial(MiniDungeonsEnv, args.persona, maps, augment=args.augment, **options)
+    vec_env = InfoMasks(LightSubprocVecEnv([make_env] * args.envs))
     if args.norm_reward:
-        vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, gamma=0.995)
-    previous = next((path for path in (out / "model_last.zip", out / "model.zip")
-                     if path.exists()), None) if args.resume else None
-    if previous is not None:
-        model = MaskablePPO.load(previous, env=vec_env, device=args.device,
-                                 tensorboard_log=str(out / "tb"))
-    else:
-        model = MaskablePPO(
-            "CnnPolicy", vec_env, seed=args.seed, device=args.device, verbose=0,
-            n_steps=512, batch_size=1024, n_epochs=4, gamma=0.995, ent_coef=args.ent_coef,
-            policy_kwargs=dict(features_extractor_class=EgoCNN,
-                               normalize_images=True),
-            tensorboard_log=str(out / "tb"),
-        )
-    callback = CurveCallback(MiniDungeonsEnv(args.persona, tuple(args.maps), **options),
+        vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, gamma=GAMMA)
+    previous = _checkpoint_to_resume(out) if args.resume else None
+    model = _make_model(args, vec_env, out, previous)
+    callback = CurveCallback(MiniDungeonsEnv(args.persona, maps, **options),
                              args.eval_every, out / "curve.csv")
     model.learn(args.timesteps, callback=callback, reset_num_timesteps=previous is None)
     callback.evaluate()

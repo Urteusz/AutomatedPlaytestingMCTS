@@ -30,8 +30,8 @@ def serve(remote: Connection, parent_remote: Connection, factory: Callable[[], g
                 observation, reset_info = env.reset()
             remote.send((observation, reward, done, info, reset_info))
         elif command == "reset":
-            options = {"options": data[1]} if data[1] else {}
-            remote.send(env.reset(seed=data[0], **options))
+            seed, options = data
+            remote.send(env.reset(seed=seed, options=options or None))
         elif command == "get_spaces":
             remote.send((env.observation_space, env.action_space))
         elif command == "env_method":
