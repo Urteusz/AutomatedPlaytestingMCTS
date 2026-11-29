@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import IO, Any
 
 Coord = tuple[int, int]
+TraceKey = tuple[str, str, int]
 
 
 def trace_path_for(results_path: str | Path) -> Path:
@@ -43,37 +44,46 @@ def trace_record(
 
 
 def write_trace(handle: IO[str], record: dict[str, Any]) -> None:
-    """Dopisuje jeden slad. Zapis idzie przed wierszem CSV, bo CSV jest znacznikiem
-    wznawiania - lepiej miec slad zdublowany niz zgubiony (loader deduplikuje)."""
+    """Dopisz jeden slad.
+
+    Zapis idzie przed wierszem CSV, bo CSV jest znacznikiem wznawiania - lepiej miec slad
+    zdublowany niz zgubiony (`load_traces` deduplikuje).
+    """
 
     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
     handle.flush()
 
 
+def _parse_trace_line(
+    line: str, line_number: int, path: Path
+) -> tuple[TraceKey, dict[str, Any]]:
+    try:
+        record = json.loads(line)
+        record["path"] = [(int(row), int(column)) for row, column in record["path"]]
+        key = (record["persona"], record["map"], int(record["trial"]))
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        # brakujacy klucz to nie egzotyka: proces ubity w trakcie zapisu zostawia ogon,
+        # ktory bywa poprawnym JSON-em bez czesci pol
+        raise ValueError(f"bledna linia {line_number} w {path}: {error}") from error
+    return key, record
+
+
 def load_traces(path: str | Path) -> list[dict[str, Any]]:
-    """Slady z pliku, z `path` jako lista krotek. Przy powtorzonym kluczu
-    (persona, mapa, proba) zostaje ostatni wpis."""
+    """Slady z pliku, z `path` jako lista krotek.
+
+    Przy powtorzonym kluczu (persona, mapa, proba) zostaje ostatni wpis.
+    """
 
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Nie znaleziono pliku ze sladami: {path}")
-    unique: dict[tuple[str, str, int], dict[str, Any]] = {}
+    unique: dict[TraceKey, dict[str, Any]] = {}
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
             line = line.strip()
             if not line:
                 continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"bledna linia {line_number} w {path}: {exc}") from exc
-            # brakujacy klucz to nie egzotyka: proces ubity w trakcie zapisu
-            # zostawia ogon, ktory bywa poprawnym JSON-em bez czesci pol
-            try:
-                record["path"] = [(int(row), int(column)) for row, column in record["path"]]
-                key = (record["persona"], record["map"], int(record["trial"]))
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"bledna linia {line_number} w {path}: {exc}") from exc
+            key, record = _parse_trace_line(line, line_number, path)
             unique[key] = record
     return list(unique.values())
 
@@ -83,8 +93,10 @@ def paths_by_persona(
     *,
     map_name: str | None = None,
 ) -> dict[str, list[list[Coord]]]:
-    """Persona -> lista sciezek. `map_name` zaweza do jednej mapy, bo kafle
-    z roznych map nie sumuja sie sensownie."""
+    """Persona -> lista sciezek.
+
+    `map_name` zaweza do jednej mapy, bo kafle z roznych map nie sumuja sie sensownie.
+    """
 
     grouped: dict[str, list[list[Coord]]] = {}
     for record in records:

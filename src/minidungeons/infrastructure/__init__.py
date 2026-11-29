@@ -1,4 +1,4 @@
-"""Filesystem integration: canonical locations of the frozen experiment data."""
+"""Integracja z systemem plikow: stale sciezki do zamrozonych danych eksperymentu."""
 
 from .paths import (
     DATA_DIR,

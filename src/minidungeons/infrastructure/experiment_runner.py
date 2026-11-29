@@ -26,8 +26,6 @@ Row = dict[str, object]
 Task = tuple[object, ...]
 
 
-
-
 @dataclass(frozen=True, slots=True)
 class CsvSchema:
     """Kolumny wyniku i typowanie przy odczycie z CSV.
@@ -60,6 +58,7 @@ class CsvSchema:
         return {name: self.cast(name, raw[name]) for name in self.fields}
 
 
+# --- wznawialny CSV ---
 
 
 def load_results(path: Path, schema: CsvSchema) -> dict[ResultKey, Row]:
@@ -111,6 +110,7 @@ def durable_writer(
     return append
 
 
+# --- pula procesow ---
 
 
 def configure_parent_interrupts() -> None:
@@ -130,15 +130,38 @@ def ignore_interrupt_in_worker() -> None:
 
 def _submit_next(
     pool: ProcessPoolExecutor,
-    task_iterator: Iterator[Task],
+    pending_tasks: Iterator[Task],
     futures: dict[Future, Task],
     task_function: Callable[..., Row],
 ) -> None:
-    try:
-        task = next(task_iterator)
-    except StopIteration:
-        return
-    futures[pool.submit(task_function, *task)] = task
+    task = next(pending_tasks, None)
+    if task is not None:
+        futures[pool.submit(task_function, *task)] = task
+
+
+def _finish_started_tasks(
+    futures: dict[Future, Task], on_result: Callable[[Row], None]
+) -> None:
+    """Po Ctrl+C: anuluj czekajace zadania, dokoncz te, ktore juz ruszyly."""
+
+    print(
+        "\nPrzerwa zgloszona. Koncze i zapisuje aktualnie wykonywane proby; "
+        "nie uruchamiam nowych...",
+        flush=True,
+    )
+    for future in list(futures):
+        if future.cancel():
+            del futures[future]
+    for future in as_completed(futures):
+        try:
+            row = future.result()
+        except (BrokenProcessPool, CancelledError):
+            # Sygnal konsoli potrafi dojsc do swiezo zrodzonego workera na Windowsie, zanim
+            # ruszy jego initializer. Proba bez wiersza w CSV powtorzy sie po wznowieniu.
+            pass
+        else:
+            on_result(row)
+        del futures[future]
 
 
 def run_in_pool(
@@ -154,47 +177,26 @@ def run_in_pool(
     Zwraca True po Ctrl+C: rozpoczete proby sa dokanczane, nowe nie startuja.
     """
 
-    task_iterator = iter(tasks)
+    pending_tasks = iter(tasks)
     futures: dict[Future, Task] = {}
     interrupted = False
     pool = ProcessPoolExecutor(max_workers=workers, initializer=ignore_interrupt_in_worker)
     try:
         for _ in range(min(workers, len(tasks))):
-            _submit_next(pool, task_iterator, futures, task_function)
-
+            _submit_next(pool, pending_tasks, futures, task_function)
         try:
             while futures:
                 finished, _ = wait(futures, return_when=FIRST_COMPLETED)
                 for future in finished:
                     on_result(future.result())
                     del futures[future]
-                    _submit_next(pool, task_iterator, futures, task_function)
+                    _submit_next(pool, pending_tasks, futures, task_function)
         except KeyboardInterrupt:
             interrupted = True
-            print(
-                "\nPrzerwa zgloszona. Koncze i zapisuje aktualnie wykonywane proby; "
-                "nie uruchamiam nowych...",
-                flush=True,
-            )
-            for future in list(futures):
-                if future.cancel():
-                    del futures[future]
-            for future in as_completed(futures):
-                try:
-                    row = future.result()
-                except (BrokenProcessPool, CancelledError):
-                    # Sygnal konsoli potrafi dojsc do swiezo zrodzonego workera
-                    # na Windowsie, zanim ruszy jego initializer. Niedokonczona
-                    # proba nie ma wiersza w CSV, wiec powtorzy sie po wznowieniu.
-                    pass
-                else:
-                    on_result(row)
-                del futures[future]
+            _finish_started_tasks(futures, on_result)
     finally:
         pool.shutdown(wait=True, cancel_futures=interrupted)
     return interrupted
-
-
 
 
 def mean_with_ci95(values: Sequence[float]) -> tuple[float, float]:
