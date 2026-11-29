@@ -9,7 +9,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from src.minidungeons.cli.mcts_experiment import mean_with_ci95, summarize
+from src.minidungeons.cli.mcts_experiment import mean_with_ci95, settings_for, summarize
+from src.minidungeons.domain.md2_search import STANDARD
 from src.minidungeons.infrastructure.paths import PROJECT_ROOT
 
 
@@ -61,6 +62,18 @@ class MctsExperimentResumeTests(unittest.TestCase):
         rows = self.read_rows()
         self.assertEqual(2, len(rows))
         self.assertEqual({"0", "1"}, {row["trial"] for row in rows})
+
+    def test_rows_carry_the_conventions_and_foreign_csv_is_refused(self) -> None:
+        self.run_experiment(1)
+        label = self.read_rows()[0]["search_policy"]
+        self.assertIn("pe=normalized;pe_portals=off;ic=mean3;fallback=visits;upe=normalized",
+                      label)
+        with self.output.open(encoding="utf-8") as handle:
+            text = handle.read()
+        self.output.write_text(text.replace(label, "ucb1+tree_terminal_only"), encoding="utf-8")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.run_experiment(2)
+        self.assertIn("innych konwencjach", caught.exception.stderr)
 
     def test_restart_discards_previous_progress(self) -> None:
         self.run_experiment(2)
@@ -115,6 +128,18 @@ class MctsExperimentResumeTests(unittest.TestCase):
 
         self.assertNotEqual(0, report.returncode)
         self.assertIn("nie znaleziono pliku z wynikami", report.stderr)
+
+
+class ConventionTests(unittest.TestCase):
+    """Regresja: `mcts_experiment` gral w surowych konwencjach silnika (PE binarne,
+    IC laczne, portale, fallback utility), wiec nie odtwarzal obowiazujacych wynikow."""
+
+    def test_ucb1_and_our_formulas_play_in_the_standard_conventions(self) -> None:
+        self.assertEqual(settings_for("ucb1"), dict(STANDARD))
+        self.assertEqual(settings_for("ours"), dict(STANDARD))
+
+    def test_paper_formulas_keep_the_pe_mode_of_their_file(self) -> None:
+        self.assertEqual(settings_for("evolved"), {**STANDARD, "pe_mode": "binary"})
 
 
 class Ucb1ReportTests(unittest.TestCase):

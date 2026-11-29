@@ -1,4 +1,4 @@
-"""Random-agent smoke runner for the reconstructed MiniDungeons 2 engine."""
+"""Losowy agent - test dymny zrekonstruowanego silnika MiniDungeons 2."""
 
 from __future__ import annotations
 
@@ -8,10 +8,16 @@ import sys
 import time
 from pathlib import Path
 
-from minidungeons.domain import MiniDungeon
+from minidungeons.domain import Metrics, MiniDungeon
+from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_MAP = PROJECT_ROOT / "data" / "maps" / "md2" / "benchmark" / "map01.txt"
+DEFAULT_MAP = MD2_BENCHMARK_DIR / "map01.txt"
+AVERAGED_METRICS = {
+    "steps": "steps_taken",
+    "treasures": "treasures_opened",
+    "monsters": "monsters_slain",
+    "potions": "potions_drunk",
+}
 
 
 def run_one(
@@ -22,7 +28,7 @@ def run_one(
     verbose: bool = True,
     draw: bool = True,
     delay: float = 0.0,
-):
+) -> Metrics:
     env.reset()
     for turn in range(max_turns):
         legal = env.legal_actions()
@@ -45,6 +51,32 @@ def run_one(
     return env.metrics
 
 
+def play_one_verbose(env: MiniDungeon, rng: random.Random, args: argparse.Namespace) -> None:
+    run_one(env, rng, max_turns=args.max_turns, verbose=not args.quiet, draw=not args.quiet)
+    print("\n=== WYNIK ===")
+    for key, value in env.metric_values().items():
+        print(f"  {key:32s}: {value}")
+    print(f"  {'outcome':32s}: {env.outcome or 'timeout'}")
+
+
+def print_statistics(env: MiniDungeon, rng: random.Random, args: argparse.Namespace) -> None:
+    wins = 0
+    deaths = 0
+    totals = dict.fromkeys(AVERAGED_METRICS, 0)
+    for _ in range(args.trials):
+        metrics = run_one(env, rng, max_turns=args.max_turns, verbose=False, draw=False)
+        wins += int(metrics.reached_exit)
+        deaths += int(metrics.died)
+        for name, attribute in AVERAGED_METRICS.items():
+            totals[name] += getattr(metrics, attribute)
+    count = args.trials
+    print(f"=== STATYSTYKA: {count} prob ===")
+    print(f"  win rate      : {wins / count:.0%}")
+    print(f"  death rate    : {deaths / count:.0%}")
+    for name, total in totals.items():
+        print(f"  avg {name:9s}: {total / count:.2f}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--map", type=Path, default=DEFAULT_MAP)
@@ -61,37 +93,9 @@ def main() -> None:
           f"ruleset: {env.rules.data['ruleset_id']}\n")
 
     if args.trials == 1:
-        run_one(
-            env,
-            rng,
-            max_turns=args.max_turns,
-            verbose=not args.quiet,
-            draw=not args.quiet,
-        )
-        print("\n=== WYNIK ===")
-        for key, value in env.metric_values().items():
-            print(f"  {key:32s}: {value}")
-        print(f"  outcome                         : {env.outcome or 'timeout'}")
-        return
-
-    totals = {
-        "wins": 0, "deaths": 0, "steps": 0,
-        "treasures": 0, "monsters": 0, "potions": 0,
-    }
-    for _ in range(args.trials):
-        metrics = run_one(env, rng, max_turns=args.max_turns, verbose=False, draw=False)
-        totals["wins"] += int(metrics.reached_exit)
-        totals["deaths"] += int(metrics.died)
-        totals["steps"] += metrics.steps_taken
-        totals["treasures"] += metrics.treasures_opened
-        totals["monsters"] += metrics.monsters_slain
-        totals["potions"] += metrics.potions_drunk
-    count = args.trials
-    print(f"=== STATYSTYKA: {count} prob ===")
-    print(f"  win rate      : {totals['wins'] / count:.0%}")
-    print(f"  death rate    : {totals['deaths'] / count:.0%}")
-    for name in ("steps", "treasures", "monsters", "potions"):
-        print(f"  avg {name:9s}: {totals[name] / count:.2f}")
+        play_one_verbose(env, rng, args)
+    else:
+        print_statistics(env, rng, args)
 
 
 if __name__ == "__main__":

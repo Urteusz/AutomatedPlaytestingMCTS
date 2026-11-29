@@ -11,19 +11,15 @@ import argparse
 import os
 import sys
 import time
-from collections import deque
-from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from minidungeons.domain import rules as rules_module  # noqa: E402
-from minidungeons.domain.engine import DIRECTION_DELTA, MiniDungeon  # noqa: E402
-from minidungeons.domain.mcts import MonteCarloTreeSearch  # noqa: E402
+from minidungeons.domain.engine import Conventions  # noqa: E402
+from minidungeons.domain.md2_search import STANDARD, MiniDungeonSearch  # noqa: E402
 from minidungeons.domain.personas import PERSONA_NAMES  # noqa: E402
 from minidungeons.domain.selection_policy import (  # noqa: E402
     UCB1Policy,
@@ -44,6 +40,8 @@ from minidungeons.infrastructure.traces import (  # noqa: E402
     trace_record,
     write_trace,
 )
+
+OURS_POLICIES = ROOT / "data" / "rules" / "evolved_policies.json"
 
 SCHEMA = CsvSchema(
     fields=(
@@ -70,87 +68,17 @@ SCHEMA = CsvSchema(
     ),
 )
 
-_ORIGINAL_RULES_PATH: Path | None = None
-_POLICIES_PATH: str | None = None
-_ORIGINAL_EXIT_DISTANCES: Any = None
-_ORIGINAL_METRIC_VALUES: Any = None
+TrialKey = tuple[str, str, int]
 
 
-def _exit_distances_without_portals(self: MiniDungeon) -> dict[tuple[int, int], int]:
-    """Kardynalny BFS autorow; celowo nie dodaje krawedzi portali."""
-
-    distances = {self.exit: 0}
-    queue = deque([self.exit])
-    while queue:
-        position = queue.popleft()
-        for direction in DIRECTION_DELTA:
-            neighbor = self._offset(position, direction)
-            if neighbor in distances or not self._is_passable(neighbor):
-                continue
-            distances[neighbor] = distances[position] + 1
-            queue.append(neighbor)
-    return distances
-
-
-def _manhattan_proximity(env: MiniDungeon) -> float:
-    """PE "cieplej/zimniej" - delegacja do silnika, zeby nie bylo dwoch definicji.
-
-    Patrz `MiniDungeon.manhattan_proximity_to_exit`.
-    """
-
-    return env.manhattan_proximity_to_exit()
-
-
-def _patched_metric_values(*, ic_mean3: bool, utility_pe: str):
-    """Zlozenie dwoch odstepstw naraz - `metric_values` mozna podmienic tylko raz.
-
-    `utility_pe` dotyczy PE **w uzytecznosciach person** (eq. 2-5), czyli tego,
-    co propaguje sie w drzewie jako R. Domyslne "binary" to kalibracja z
-    docs/rules/decisions.md (win rate baseline'u zgodny z Tabela II). Wariant
-    "normalized" (1 - d/dmax, 1 na wyjsciu) daje baseline'owi ciagly kompas do
-    wyjscia - swiadome odstepstwo, do zaraportowania osobna tabela: win rate
-    rosnie do ~47% dla Runnera wobec 10% z Tabeli II.
-    """
-
-    def metric_values(self: MiniDungeon) -> dict[str, int | float | bool]:
-        values = _ORIGINAL_METRIC_VALUES(self)
-        if ic_mean3:
-            values["interactive_ratio"] = (
-                float(values["monster_ratio"])
-                + float(values["potion_ratio"])
-                + float(values["treasure_ratio"])
-            ) / 3.0
-        if utility_pe == "normalized":
-            values["proximity_to_exit"] = self.normalized_proximity_to_exit()
-        elif utility_pe == "manhattan":
-            values["proximity_to_exit"] = _manhattan_proximity(self)
-        return values
-
-    return metric_values
-
-
-def configure_task(
-    *, pe_portals: str, ic_mode: str, utility_pe: str = "binary", policies: str | None = None
-) -> None:
-    """Ustaw kazda zmienna globalna jawnie, takze przy recyklingu workera."""
-
-    global _ORIGINAL_RULES_PATH, _ORIGINAL_EXIT_DISTANCES, _ORIGINAL_METRIC_VALUES
-    global _POLICIES_PATH
-    _POLICIES_PATH = policies
-    if _ORIGINAL_RULES_PATH is None:
-        _ORIGINAL_RULES_PATH = rules_module.DEFAULT_RULES_PATH
-        _ORIGINAL_EXIT_DISTANCES = MiniDungeon._compute_exit_distances
-        _ORIGINAL_METRIC_VALUES = MiniDungeon.metric_values
-
-    rules_module.DEFAULT_RULES_PATH = _ORIGINAL_RULES_PATH
-    MiniDungeon._compute_exit_distances = (
-        _ORIGINAL_EXIT_DISTANCES if pe_portals == "on" else _exit_distances_without_portals
-    )
-    MiniDungeon.metric_values = (
-        _ORIGINAL_METRIC_VALUES
-        if ic_mode == "combined" and utility_pe == "binary"
-        else _patched_metric_values(ic_mean3=ic_mode != "combined", utility_pe=utility_pe)
-    )
+def make_policy(policy_name: str, persona: str, policies: str | None, pe_mode: str):
+    # "evolved" = eq. 6-9 z artykulu (data/rules/tree_policies.json),
+    # "ours" = formuly z wlasnej ewolucji GP (data/rules/evolved_policies.json)
+    if policy_name == "ucb1":
+        return UCB1Policy()
+    if policy_name == "ours":
+        return evolved_policy_for(persona, path=Path(policies or OURS_POLICIES), pe_mode=pe_mode)
+    return evolved_policy_for(persona, pe_mode=pe_mode)
 
 
 def run_one(
@@ -167,22 +95,9 @@ def run_one(
     pe_portals: str,
     ic_mode: str,
 ) -> dict[str, object]:
-    configure_task(
-        pe_portals=pe_portals, ic_mode=ic_mode, utility_pe=utility_pe, policies=policies
-    )
-    # "evolved" = eq. 6-9 z artykulu (data/rules/tree_policies.json),
-    # "ours" = formuly z wlasnej ewolucji GP (data/rules/evolved_policies.json)
-    if policy_name == "ucb1":
-        policy = UCB1Policy()
-    elif policy_name == "ours":
-        policy = evolved_policy_for(
-            persona,
-            path=Path(_POLICIES_PATH or ROOT / "data" / "rules" / "evolved_policies.json"),
-            pe_mode=pe_mode,
-        )
-    else:
-        policy = evolved_policy_for(persona, pe_mode=pe_mode)
-    agent = MonteCarloTreeSearch(map_path, policy=policy)
+    policy = make_policy(policy_name, persona, policies, pe_mode)
+    conventions = Conventions(utility_pe=utility_pe, ic_mode=ic_mode, pe_portals=pe_portals)
+    agent = MiniDungeonSearch(map_path, policy=policy, conventions=conventions)
     start = time.perf_counter()
     metrics = agent.play_single_tree(
         persona,
@@ -223,14 +138,15 @@ def run_one(
     }
 
 
-def key_for(task_or_row: Any) -> tuple[str, str, int]:
-    if isinstance(task_or_row, dict):
-        return (
-            str(task_or_row["persona"]),
-            str(task_or_row["map"]),
-            int(task_or_row["trial"]),
-        )
-    return str(task_or_row[1]), Path(task_or_row[0]).stem, int(task_or_row[2])
+def row_key(row: dict) -> TrialKey:
+    """Klucz wiersza CSV albo sladu."""
+
+    return str(row["persona"]), str(row["map"]), int(row["trial"])
+
+
+def task_key(task: tuple) -> TrialKey:
+    map_path, persona, trial = task[:3]
+    return str(persona), Path(map_path).stem, int(trial)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -243,17 +159,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--personas", nargs="*", default=list(PERSONA_NAMES))
     parser.add_argument("--maps", nargs="*", default=None)
-    parser.add_argument(
-        "--pe-mode",
-        choices=("binary", "normalized", "manhattan", "graded"),
-        default="normalized",
-    )
-    parser.add_argument("--pe-portals", choices=("on", "off"), default="off")
-    parser.add_argument("--ic-mode", choices=("mean3", "combined"), default="mean3")
-    parser.add_argument("--fallback", choices=("utility", "mean", "visits"), default="utility")
-    parser.add_argument(
-        "--utility-pe", choices=("binary", "normalized", "manhattan"), default="binary"
-    )
+    # konwencje: domyslnie obowiazujace (md2_search.STANDARD)
+    parser.add_argument("--pe-mode", choices=("binary", "normalized", "manhattan", "graded"),
+                        default=STANDARD["pe_mode"])
+    parser.add_argument("--pe-portals", choices=("on", "off"), default=STANDARD["pe_portals"])
+    parser.add_argument("--ic-mode", choices=("mean3", "combined"), default=STANDARD["ic_mode"])
+    parser.add_argument("--fallback", choices=("utility", "mean", "visits"),
+                        default=STANDARD["fallback"])
+    parser.add_argument("--utility-pe", choices=("binary", "normalized", "manhattan"),
+                        default=STANDARD["utility_pe"])
     parser.add_argument(
         "--policies", default=None,
         help="inny plik formul dla --policy ours (domyslnie data/rules/evolved_policies.json)",
@@ -264,20 +178,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    configure_parent_interrupts()
-    args = build_parser().parse_args()
-    if args.iterations < 1 or args.trials < 0 or args.workers < 1:
-        raise SystemExit("iterations/workers musza byc dodatnie, trials nieujemne")
-
-    output = args.out or ROOT / "data" / "results" / f"final_{args.tag}.csv"
-    traces = args.traces or trace_path_for(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
+def select_maps(names: list[str] | None) -> list[Path]:
     map_paths = sorted(MD2_BENCHMARK_DIR.glob("map??.txt"))
-    if args.maps:
-        requested_maps = set(args.maps)
-        map_paths = [path for path in map_paths if path.stem in requested_maps]
-    tasks = [
+    if not names:
+        return map_paths
+    requested = set(names)
+    return [path for path in map_paths if path.stem in requested]
+
+
+def build_tasks(args: argparse.Namespace, map_paths: list[Path]) -> list[tuple]:
+    """Argumenty `run_one` w jej kolejnosci; `run_in_pool` rozpakowuje je na wywolanie."""
+
+    return [
         (
             str(map_path),
             persona,
@@ -297,14 +209,28 @@ def main() -> None:
         for trial in range(args.trials)
     ]
 
+
+def main() -> None:
+    configure_parent_interrupts()
+    args = build_parser().parse_args()
+    if args.iterations < 1 or args.trials < 0 or args.workers < 1:
+        raise SystemExit("iterations/workers musza byc dodatnie, trials nieujemne")
+
+    output = args.out or ROOT / "data" / "results" / f"final_{args.tag}.csv"
+    traces = args.traces or trace_path_for(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tasks = build_tasks(args, select_maps(args.maps))
+
+    # proba jest gotowa dopiero, gdy ma i wiersz CSV, i slad
     existing = {} if args.restart else load_results(output, SCHEMA)
-    trace_keys: set[tuple[str, str, int]] = set()
+    trace_keys: set[TrialKey] = set()
     if not args.restart and traces.exists():
-        trace_keys = {key_for(record) for record in load_traces(traces)}
-    requested = {key_for(task) for task in tasks}
+        trace_keys = {row_key(record) for record in load_traces(traces)}
+    requested = {task_key(task) for task in tasks}
     results = {key: row for key, row in existing.items() if key in requested}
     missing = [
-        task for task in tasks if key_for(task) not in results or key_for(task) not in trace_keys
+        task for task in tasks
+        if task_key(task) not in results or task_key(task) not in trace_keys
     ]
     print(
         f"{len(tasks)} gier, policy={args.policy}, tag={args.tag}, iter={args.iterations}, "
@@ -316,16 +242,15 @@ def main() -> None:
     csv_new = needs_header(output, restart=args.restart)
     trace_mode = "w" if args.restart else "a"
     started = time.perf_counter()
-    with ExitStack() as stack:
-        csv_handle = stack.enter_context(
-            output.open("w" if csv_new else "a", newline="", encoding="utf-8")
-        )
+    with (
+        output.open("w" if csv_new else "a", newline="", encoding="utf-8") as csv_handle,
+        traces.open(trace_mode, encoding="utf-8") as trace_handle,
+    ):
         append = durable_writer(csv_handle, SCHEMA, write_header=csv_new)
-        trace_handle = stack.enter_context(traces.open(trace_mode, encoding="utf-8"))
 
-        def report(row: dict[str, object]) -> None:
+        def store(row: dict[str, object]) -> None:
             trajectory = row.pop("trajectory")
-            key = key_for(row)
+            key = row_key(row)
             if key not in trace_keys:
                 write_trace(trace_handle, trajectory)  # type: ignore[arg-type]
                 os.fsync(trace_handle.fileno())
@@ -340,7 +265,7 @@ def main() -> None:
                 flush=True,
             )
 
-        interrupted = run_in_pool(run_one, missing, workers=args.workers, on_result=report)
+        interrupted = run_in_pool(run_one, missing, workers=args.workers, on_result=store)
 
     elapsed = time.perf_counter() - started
     wins = sum(int(row["win"]) for row in results.values())

@@ -6,12 +6,18 @@ import argparse
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import IO
 
-from minidungeons.domain.mcts import MonteCarloTreeSearch
+from minidungeons.domain.md2_search import (
+    STANDARD,
+    MiniDungeonSearch,
+    conventions_label,
+    conventions_of,
+    policy_file_settings,
+)
 from minidungeons.domain.personas import PERSONA_NAMES
 from minidungeons.domain.selection_policy import (
     SelectionPolicy,
@@ -22,6 +28,7 @@ from minidungeons.infrastructure.experiment_runner import (
     CsvSchema,
     ResultKey,
     Row,
+    Task,
     configure_parent_interrupts,
     durable_writer,
     load_results,
@@ -29,16 +36,20 @@ from minidungeons.infrastructure.experiment_runner import (
     needs_header,
     run_in_pool,
 )
-from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR, PROJECT_ROOT
+from minidungeons.infrastructure.paths import (
+    EVOLVED_POLICIES_PATH,
+    MD2_BENCHMARK_DIR,
+    RESULTS_DIR,
+)
 from minidungeons.infrastructure.traces import trace_path_for, trace_record, write_trace
 
-RESULTS_DIR = PROJECT_ROOT / "data" / "results"
 SEARCH_POLICY = "tree_terminal_only"
 TREE_POLICIES = ("ucb1", "evolved", "ours")
 
+# None = domyslny plik formul, czyli eq. 6-9 z artykulu
 POLICY_FILES = {
     "evolved": None,
-    "ours": PROJECT_ROOT / "data" / "rules" / "evolved_policies.json",
+    "ours": EVOLVED_POLICIES_PATH,
 }
 DEFAULT_OUT = {
     "ucb1": RESULTS_DIR / "ucb1_tree_terminal.csv",
@@ -48,14 +59,24 @@ DEFAULT_OUT = {
 
 SCHEMA = CsvSchema(
     fields=(
-        "persona", "map", "trial", "search_policy", "win", "died", "turns", "steps",
-        "health_left", "monster_ratio", "potion_ratio", "treasure_ratio",
-        "interactive_ratio", "iterations", "time_sec",
+        "persona",
+        "map",
+        "trial",
+        "search_policy",
+        "win",
+        "died",
+        "turns",
+        "steps",
+        "health_left",
+        "monster_ratio",
+        "potion_ratio",
+        "treasure_ratio",
+        "interactive_ratio",
+        "iterations",
+        "time_sec",
     ),
     key=("persona", "map", "trial"),
-    integers=frozenset(
-        {"trial", "win", "died", "turns", "steps", "health_left", "iterations"}
-    ),
+    integers=frozenset({"trial", "win", "died", "turns", "steps", "health_left", "iterations"}),
     floats=frozenset(
         {"monster_ratio", "potion_ratio", "treasure_ratio", "interactive_ratio", "time_sec"}
     ),
@@ -67,6 +88,7 @@ TABLE_PERSONAS = (
     ("TC", "treasure_collector"),
     ("C", "completionist"),
 )
+# (etykieta, kolumna CSV, czy wypisac jako procent)
 TABLE_METRICS = (
     ("Monsters", "monster_ratio", True),
     ("Potions", "potion_ratio", True),
@@ -80,8 +102,22 @@ TABLE_TITLES = {
     "evolved": "EVOLVED TREE POLICY (eq. 6-9 z artykulu)",
     "ours": "WLASNA EWOLUCJA GP",
 }
+LABEL_WIDTH = 21
+VALUE_WIDTH = 16
 
 
+def settings_for(tree_policy: str) -> dict[str, str]:
+    """UCB1 gra w obowiazujacych konwencjach, formuly - w zapisanych w swoim pliku."""
+
+    if tree_policy == "ucb1":
+        return dict(STANDARD)
+    if tree_policy in POLICY_FILES:
+        return policy_file_settings(POLICY_FILES[tree_policy])
+    raise ValueError(f"Nieznana tree policy {tree_policy!r}; mam: {TREE_POLICIES}")
+
+
+def search_policy_label(tree_policy: str) -> str:
+    return f"{tree_policy}+{SEARCH_POLICY};{conventions_label(settings_for(tree_policy))}"
 
 
 def build_policy(tree_policy: str, persona: str) -> SelectionPolicy:
@@ -89,38 +125,51 @@ def build_policy(tree_policy: str, persona: str) -> SelectionPolicy:
 
     if tree_policy == "ucb1":
         return UCB1Policy()
-    if tree_policy in POLICY_FILES:
-        return evolved_policy_for(persona, path=POLICY_FILES[tree_policy])
-    raise ValueError(f"Nieznana tree policy {tree_policy!r}; mam: {TREE_POLICIES}")
+    return evolved_policy_for(persona, path=POLICY_FILES[tree_policy],
+                              pe_mode=settings_for(tree_policy)["pe_mode"])
 
 
 def run_one(
     map_path: str, persona: str, trial: int, time_limit: float, tree_policy: str = "ucb1"
 ) -> Row:
-    agent = MonteCarloTreeSearch(map_path, policy=build_policy(tree_policy, persona))
+    settings = settings_for(tree_policy)
+    agent = MiniDungeonSearch(map_path, policy=build_policy(tree_policy, persona),
+                              conventions=conventions_of(settings))
     start = time.perf_counter()
-    metrics = agent.play_single_tree(persona, time_limit_s=time_limit, seed=trial)
+    metrics = agent.play_single_tree(persona, time_limit_s=time_limit, seed=trial,
+                                     fallback=settings["fallback"])
     elapsed = time.perf_counter() - start
     map_name = Path(map_path).stem
+    trajectory = trace_record(
+        persona=persona,
+        map_name=map_name,
+        trial=trial,
+        actions=agent.played,
+        path=agent.path,
+        from_tree=agent.from_tree,
+    )
     return {
         # slad wraca osobnym kluczem; zapis do CSV zdejmuje go przed wierszem
-        "trajectory": trace_record(
-            persona=persona, map_name=map_name, trial=trial,
-            actions=agent.played, path=agent.path, from_tree=agent.from_tree,
-        ),
-        "persona": persona, "map": map_name, "trial": trial,
-        "search_policy": f"{tree_policy}+{SEARCH_POLICY}",
-        "win": int(metrics["reached_exit"]), "died": int(metrics["died"]),
-        "turns": metrics["turns"], "steps": metrics["steps"],
+        "trajectory": trajectory,
+        "persona": persona,
+        "map": map_name,
+        "trial": trial,
+        "search_policy": search_policy_label(tree_policy),
+        "win": int(metrics["reached_exit"]),
+        "died": int(metrics["died"]),
+        "turns": metrics["turns"],
+        "steps": metrics["steps"],
         "health_left": metrics["health_left"],
         "monster_ratio": round(metrics["monster_ratio"], 3),
         "potion_ratio": round(metrics["potion_ratio"], 3),
         "treasure_ratio": round(metrics["treasure_ratio"], 3),
         "interactive_ratio": round(metrics["interactive_ratio"], 3),
-        "iterations": metrics["iterations"], "time_sec": round(elapsed, 1),
+        "iterations": metrics["iterations"],
+        "time_sec": round(elapsed, 1),
     }
 
 
+# --- Tabela II ---
 
 
 def format_table_value(mean: float, ci95: float, percentage: bool) -> str:
@@ -130,6 +179,17 @@ def format_table_value(mean: float, ci95: float, percentage: bool) -> str:
     return f"{mean:.{decimals}f} ± {ci95:.{decimals}f}"
 
 
+def _table_cell(rows: Sequence[Row], field_name: str, percentage: bool) -> str:
+    if not rows:
+        return "-"
+    mean, ci95 = mean_with_ci95([float(row[field_name]) for row in rows])
+    return format_table_value(mean, ci95, percentage)
+
+
+def _table_line(label: str, cells: Sequence[object]) -> str:
+    return f"{label:<{LABEL_WIDTH}}" + "".join(f"{cell:>{VALUE_WIDTH}}" for cell in cells)
+
+
 def summarize(rows: list[Row], tree_policy: str = "ucb1") -> None:
     """Wypisz wyniki jednej polityki w ukladzie Tabeli II z artykulu."""
 
@@ -137,29 +197,16 @@ def summarize(rows: list[Row], tree_policy: str = "ucb1") -> None:
         persona: [row for row in rows if row["persona"] == persona]
         for _, persona in TABLE_PERSONAS
     }
-    label_width, value_width = 21, 16
     title = TABLE_TITLES.get(tree_policy, tree_policy)
     print(f"\n=== {title} - TABELA II (srednia ± 95% CI) ===")
-    print(
-        f"{'Metric':<{label_width}}"
-        + "".join(f"{short:>{value_width}}" for short, _ in TABLE_PERSONAS)
-    )
+    print(_table_line("Metric", [short for short, _ in TABLE_PERSONAS]))
     for label, field_name, percentage in TABLE_METRICS:
-        cells: list[str] = []
-        for _, persona in TABLE_PERSONAS:
-            persona_rows = grouped[persona]
-            if not persona_rows:
-                cells.append("-")
-                continue
-            mean, ci95 = mean_with_ci95([float(row[field_name]) for row in persona_rows])
-            cells.append(format_table_value(mean, ci95, percentage))
-        print(f"{label:<{label_width}}" + "".join(f"{cell:>{value_width}}" for cell in cells))
-    print(
-        f"{'Liczba prob (n)':<{label_width}}"
-        + "".join(f"{len(grouped[persona]):>{value_width}}" for _, persona in TABLE_PERSONAS)
-    )
+        cells = [_table_cell(grouped[persona], field_name, percentage) for persona in grouped]
+        print(_table_line(label, cells))
+    print(_table_line("Liczba prob (n)", [len(persona_rows) for persona_rows in grouped.values()]))
 
 
+# --- linia polecen ---
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -213,12 +260,47 @@ def report_only(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
     summarize(list(saved.values()), args.policy)
 
 
+def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.trials < 0:
+        parser.error("--trials nie moze byc ujemne")
+    if args.time_limit < 0:
+        parser.error("--time-limit nie moze byc ujemny")
+    if args.workers < 1:
+        parser.error("--workers musi wynosic co najmniej 1")
+
+
+def select_maps(names: Sequence[str] | None) -> list[Path]:
+    map_paths = sorted(MD2_BENCHMARK_DIR.glob("map??.txt"))
+    if not names:
+        return map_paths
+    wanted = set(names)
+    return [path for path in map_paths if path.stem in wanted]
+
+
+def task_key(task: Task) -> ResultKey:
+    """Klucz CSV (persona, mapa, proba) z krotki argumentow `run_one`."""
+
+    map_path, persona, trial = task[0], task[1], task[2]
+    return persona, Path(str(map_path)).stem, int(trial)  # type: ignore[return-value]
+
+
+def load_existing(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> dict[ResultKey, Row]:
+    if args.restart:
+        return {}
+    try:
+        return load_results(args.out, SCHEMA)
+    except ValueError as error:
+        parser.error(str(error))
+
+
 def make_reporter(
-    append: Any,
+    append: Callable[[Row], None],
     results: dict[ResultKey, Row],
     total: int,
-    trace_handle: Any,
-) -> Any:
+    trace_handle: IO[str] | None,
+) -> Callable[[Row], None]:
     """Callback puli: zdejmij slad, odsiej duplikat, zapisz wiersz, zamelduj."""
 
     def on_result(row: Row) -> None:
@@ -240,9 +322,32 @@ def make_reporter(
     return on_result
 
 
-def task_key(task: Mapping[str, object] | tuple) -> ResultKey:
-    map_path, persona, trial = task[0], task[1], task[2]
-    return persona, Path(str(map_path)).stem, int(trial)  # type: ignore[return-value]
+def run_tasks(
+    args: argparse.Namespace,
+    tasks: Sequence[Task],
+    results: dict[ResultKey, Row],
+    total: int,
+    trace_path: Path | None,
+) -> bool:
+    """Dopisuj wyniki do CSV (i slady do JSONL) w miare liczenia; True po Ctrl+C."""
+
+    create_file = needs_header(args.out, restart=args.restart)
+    mode = "w" if create_file else "a"
+    with ExitStack() as stack:
+        handle = stack.enter_context(args.out.open(mode, newline="", encoding="utf-8"))
+        append = durable_writer(handle, SCHEMA, write_header=create_file)
+        trace_handle = None
+        if trace_path is not None:
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            trace_handle = stack.enter_context(trace_path.open(mode, encoding="utf-8"))
+        if not tasks:
+            return False
+        return run_in_pool(
+            run_one,
+            tasks,
+            workers=args.workers,
+            on_result=make_reporter(append, results, total, trace_handle),
+        )
 
 
 def main() -> None:
@@ -256,17 +361,9 @@ def main() -> None:
         report_only(parser, args)
         return
 
-    if args.trials < 0:
-        parser.error("--trials nie moze byc ujemne")
-    if args.time_limit < 0:
-        parser.error("--time-limit nie moze byc ujemny")
-    if args.workers < 1:
-        parser.error("--workers musi wynosic co najmniej 1")
-
-    map_paths = sorted(MD2_BENCHMARK_DIR.glob("map??.txt"))
-    if args.maps:
-        map_paths = [path for path in map_paths if path.stem in set(args.maps)]
-    all_tasks = [
+    validate_args(args, parser)
+    map_paths = select_maps(args.maps)
+    all_tasks: list[Task] = [
         (str(map_path), persona, trial, args.time_limit, args.policy)
         for persona in args.personas
         for map_path in map_paths
@@ -274,15 +371,13 @@ def main() -> None:
     ]
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    if args.restart:
-        existing_results: dict[ResultKey, Row] = {}
-    else:
-        try:
-            existing_results = load_results(args.out, SCHEMA)
-        except ValueError as error:
-            parser.error(str(error))
-
+    existing_results = load_existing(args, parser)
     requested_keys = {task_key(task) for task in all_tasks}
+    label = search_policy_label(args.policy)
+    foreign = {str(row["search_policy"]) for row in existing_results.values()} - {label}
+    if foreign:
+        parser.error(f"{args.out} ma wyniki w innych konwencjach {sorted(foreign)}, "
+                     f"a teraz liczymy {label}; podaj inny --out albo --restart")
     results = {key: row for key, row in existing_results.items() if key in requested_keys}
     unrelated_count = len(existing_results) - len(results)
     tasks = [task for task in all_tasks if task_key(task) not in results]
@@ -290,7 +385,7 @@ def main() -> None:
     print(
         f"{total} gier (persony={args.personas}, mapy={len(map_paths)}, "
         f"proby={args.trials}, limit={args.time_limit:.0f}s, workers={args.workers}); "
-        f"policy={args.policy}+{SEARCH_POLICY}, zapisane={len(results)}, pozostalo={len(tasks)}",
+        f"policy={label}, zapisane={len(results)}, pozostalo={len(tasks)}",
         flush=True,
     )
     if unrelated_count:
@@ -301,24 +396,8 @@ def main() -> None:
         )
 
     start = time.perf_counter()
-    create_file = needs_header(args.out, restart=args.restart)
-    mode = "w" if create_file else "a"
     trace_path = None if args.no_traces else (args.traces or trace_path_for(args.out))
-    interrupted = False
-    with ExitStack() as stack:
-        handle = stack.enter_context(args.out.open(mode, newline="", encoding="utf-8"))
-        append = durable_writer(handle, SCHEMA, write_header=create_file)
-        trace_handle = None
-        if trace_path is not None:
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            trace_handle = stack.enter_context(trace_path.open(mode, encoding="utf-8"))
-        if tasks:
-            interrupted = run_in_pool(
-                run_one,
-                tasks,
-                workers=args.workers,
-                on_result=make_reporter(append, results, total, trace_handle),
-            )
+    interrupted = run_tasks(args, tasks, results, total, trace_path)
 
     print(f"\nczas calosci: {(time.perf_counter() - start) / 3600:.2f} h")
     summarize(list(results.values()), args.policy)
