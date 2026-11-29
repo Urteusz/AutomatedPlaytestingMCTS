@@ -8,7 +8,7 @@ from src.minidungeons.domain.gp_fitness import (
     core_metric_value,
     evaluate_playthrough,
 )
-from src.minidungeons.domain.mcts import MonteCarloTreeSearch
+from src.minidungeons.domain.md2_search import MiniDungeonSearch
 from src.minidungeons.domain.personas import PERSONA_NAMES, utility_from_metrics
 from src.minidungeons.domain.selection_policy import EvolvedPolicy
 from src.minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR
@@ -77,7 +77,7 @@ class PlaythroughEvaluationTests(unittest.TestCase):
         """f_R = U_R z sekcji VI-A - fitness nie jest osobnym wzorem."""
 
         policy = EvolvedPolicy(FORMULA, pe_mode="graded")
-        agent = MonteCarloTreeSearch(MAP, policy=policy)
+        agent = MiniDungeonSearch(MAP, policy=policy)
         metrics = agent.play_single_tree(
             "runner", time_limit_s=None, seed=0, max_iterations=40
         )

@@ -1,31 +1,56 @@
-"""MCTS dla person MiniDungeons 2 - petla wspolna dla kazdej tree policy."""
+"""MCTS niezalezny od gry - petla wspolna dla kazdej tree policy.
+
+Gra to dowolny obiekt spelniajacy `GameState`; utility persony i terminale tree
+policy przychodza z zewnatrz. Podpiecie MiniDungeons 2: `md2_search.MiniDungeonSearch`.
+"""
 
 from __future__ import annotations
 
 import random
 import time
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Any, Protocol, Self
 
-from .engine import Action, Coord, MiniDungeon
-from .expression import TERMINAL_ORDER, terminal_values
-from .personas import utility
 from .selection_policy import SelectionPolicy, UCB1Policy
+
+
+class GameState(Protocol):
+    """Stan gry widziany przez MCTS.
+
+    `step` musi byc deterministyczny - sciezke znaleziona w drzewie odgrywamy
+    ponownie na prawdziwym stanie. Akcje sa kluczami slownika, wiec hashowalne.
+    """
+
+    done: bool
+
+    @property
+    def won(self) -> bool: ...
+
+    def legal_actions(self) -> Sequence[Hashable]: ...
+
+    def step(self, action: Any) -> Any: ...
+
+    def clone(self) -> Self: ...
+
+    def metric_values(self) -> dict[str, Any]: ...
+
+
+# (persona, stan) -> ocena stanu; persona to dowolny klucz, np. nazwa
+Utility = Callable[[Any, GameState], float]
+# stan -> zmienne dla tree policy (Tabela I w MD2), stala dlugosc
+Terminals = Callable[[GameState], tuple[float, ...]]
 
 
 @dataclass(frozen=True, slots=True)
 class TreeSpec:
     """Konfiguracja wezlow wynikajaca z tree policy; `Node` nie zna konkretnej polityki."""
 
-    collect_terminals: bool = False
-    pe_mode: str = "binary"
+    terminal_count: int = 0
 
-    @classmethod
-    def for_policy(cls, policy: SelectionPolicy) -> TreeSpec:
-        return cls(
-            collect_terminals=policy.needs_terminals,
-            pe_mode=policy.pe_mode,
-        )
+    @property
+    def collect_terminals(self) -> bool:
+        return self.terminal_count > 0
 
 
 DEFAULT_SPEC = TreeSpec()
@@ -39,25 +64,25 @@ class Node:
 
     def __init__(
         self,
-        env: MiniDungeon,
+        env: GameState,
         parent: Node | None,
-        action: Action | None,
+        action: Hashable | None,
         spec: TreeSpec = DEFAULT_SPEC,
     ) -> None:
         self.env = env
         self.parent = parent
         self.action = action
         self.spec = spec
-        self.children: dict[Action, Node] = {}
+        self.children: dict[Hashable, Node] = {}
         self.untried = list(env.legal_actions())
         self.visits: int = 0
         self.total_utility = 0.0
         # wyczerpany = terminalny albo rozwiniety z samymi wyczerpanymi dziecmi;
         # polityka bez czlonu eksploracyjnego inaczej wybiera martwy lisc w kolko
         self.exhausted = not self.untried
-        # sumy zmiennych Tabeli I po stanach koncowych symulacji, jak R (sekcja V-A)
+        # sumy terminali po stanach koncowych symulacji, jak R (sekcja V-A)
         self.terminal_sums: list[float] | None = (
-            [0.0] * len(TERMINAL_ORDER) if spec.collect_terminals else None
+            [0.0] * spec.terminal_count if spec.collect_terminals else None
         )
 
     def expand(self, rng: random.Random) -> Node:
@@ -93,33 +118,41 @@ class Node:
 class MonteCarloTreeSearch:
     """Jedno drzewo nad jednym stanem gry plus slad odegranej partii."""
 
-    def __init__(self, map_path: str | Path, policy: SelectionPolicy | None = None) -> None:
+    def __init__(
+        self,
+        env: GameState,
+        utility: Utility,
+        policy: SelectionPolicy | None = None,
+        *,
+        terminals: Terminals | None = None,
+    ) -> None:
         self.policy = policy if policy is not None else UCB1Policy()
-        self.spec = TreeSpec.for_policy(self.policy)
-        self.env = MiniDungeon(map_path)
-        self.root = Node(self.env.clone(), None, None, self.spec)
-        self.played: list[Action] = []
-        self.path: list[Coord] = [self.env.hero_position]
+        self.utility = utility
+        self.terminals = terminals if self.policy.needs_terminals else None
+        if self.policy.needs_terminals and terminals is None:
+            raise ValueError("Tree policy potrzebuje terminali - podaj `terminals`")
+        self.spec = TreeSpec(len(self.terminals(env)) if self.terminals else 0)
+        self.env = env
+        self.root = Node(env.clone(), None, None, self.spec)
+        self.played: list[Hashable] = []
         self.from_tree: bool | None = None
+        # wywolania `step` na modelu gry w trakcie budowy drzewa (ekspansje + rollouty);
+        # wspolna waluta budzetu z PPO, niezalezna od jezyka i sprzetu
+        self.model_steps = 0
 
     @property
     def done(self) -> bool:
         return self.env.done
 
-    def legal_actions(self) -> tuple[Action, ...]:
+    def legal_actions(self) -> Sequence[Hashable]:
         return self.env.legal_actions()
 
-    def step(self, action: Action | str) -> dict[str, object]:
-        _, info = self.env.step(action)
-        self.played.append(action if isinstance(action, Action) else Action.move(action))
-        # kafel portalu tez jest odwiedzony - bez niego slad przeskakuje przez mape
-        for event in info["events"]:
-            if event["type"] == "teleport" and event.get("actor") == "hero":
-                self.path.append(event["from"])  # type: ignore[arg-type]
-        self.path.append(self.env.hero_position)
-        return info
+    def step(self, action: Hashable) -> Any:
+        result = self.env.step(action)
+        self.played.append(action)
+        return result
 
-    def _iterate(self, persona: str, rng: random.Random) -> Node:
+    def _iterate(self, persona: Any, rng: random.Random) -> Node:
         """Jedna iteracja MCTS; zwraca lisc, na ktorym skonczyla sie selekcja."""
 
         node = self.root
@@ -127,12 +160,13 @@ class MonteCarloTreeSearch:
             node = node.best_child(self.policy)
         if node.untried and not node.env.done:
             node = node.expand(rng)
+            self.model_steps += 1
         value, terminals = self.rollout(node.env, persona, rng)
         self.backpropagate(node, value, terminals)
         return node
 
     def rollout(
-        self, env: MiniDungeon, persona: str, rng: random.Random, depth: int = 10
+        self, env: GameState, persona: Any, rng: random.Random, depth: int = 10
     ) -> tuple[float, tuple[float, ...] | None]:
         sim = env.clone()
         for _ in range(depth):
@@ -140,10 +174,9 @@ class MonteCarloTreeSearch:
             if not legal:
                 break
             sim.step(rng.choice(legal))
-        terminals = None
-        if self.spec.collect_terminals:
-            terminals = terminal_values(sim, pe_mode=self.spec.pe_mode)
-        return utility(persona, sim), terminals
+            self.model_steps += 1
+        terminals = self.terminals(sim) if self.terminals else None
+        return self.utility(persona, sim), terminals
 
     def backpropagate(
         self, node: Node, value: float, terminals: tuple[float, ...] | None = None
@@ -160,7 +193,7 @@ class MonteCarloTreeSearch:
             current.refresh_exhausted()
             current = current.parent
 
-    def search(self, persona: str, iterations: int, seed: int = 0) -> Action | None:
+    def search(self, persona: Any, iterations: int, seed: int = 0) -> Hashable | None:
         """Jeden ruch: zbuduj drzewo w zadanym budzecie i oddaj najlepsza akcje."""
 
         rng = random.Random(seed)
@@ -173,11 +206,12 @@ class MonteCarloTreeSearch:
 
     def _build_tree(
         self,
-        persona: str,
+        persona: Any,
         rng: random.Random,
         deadline: float | None,
         max_iterations: int | None,
-    ) -> tuple[list[Action] | None, int]:
+        max_steps: int | None = None,
+    ) -> tuple[list[Hashable] | None, int]:
         """Buduj drzewo do wygranej albo wyczerpania budzetu; zwraca (sciezka | None, iteracje).
 
         Wygrana tylko w rollout-cie sie nie liczy - potrzebny terminalny wezel drzewa.
@@ -189,33 +223,39 @@ class MonteCarloTreeSearch:
                 break
             if max_iterations is not None and iterations >= max_iterations:
                 break
+            if max_steps is not None and self.model_steps >= max_steps:
+                break
             iterations += 1
             node = self._iterate(persona, rng)
-            if node.env.done and node.env.metrics.reached_exit:
+            if node.env.done and node.env.won:
                 return self._path_to(node), iterations
         return None, iterations
 
     def play_single_tree(
         self,
-        persona: str,
+        persona: Any,
         time_limit_s: float | None = 300.0,
         seed: int = 0,
         *,
         max_iterations: int | None = None,
+        max_steps: int | None = None,
         fallback: str = "utility",
-    ) -> dict[str, int | float | bool]:
+    ) -> dict[str, Any]:
         """Protokol z artykulu: jedno drzewo na mape, potem odegranie najlepszej sekwencji.
 
-        Konczy pierwszy osiagniety budzet; tylko iteracyjny jest odtwarzalny.
+        Konczy pierwszy osiagniety budzet; iteracyjny i krokowy (`max_steps` wywolan
+        `step` modelu, przekroczony najwyzej o jedna iteracje) sa odtwarzalne.
         """
 
-        if time_limit_s is None and max_iterations is None:
+        if time_limit_s is None and max_iterations is None and max_steps is None:
             raise ValueError(
-                "Podaj time_limit_s, max_iterations albo oba - inaczej petla nie ma stopu"
+                "Podaj time_limit_s, max_iterations albo max_steps - inaczej petla nie ma stopu"
             )
         rng = random.Random(seed)
         deadline = None if time_limit_s is None else time.perf_counter() + time_limit_s
-        winning_actions, iterations = self._build_tree(persona, rng, deadline, max_iterations)
+        winning_actions, iterations = self._build_tree(
+            persona, rng, deadline, max_iterations, max_steps
+        )
         self.from_tree = winning_actions is not None
         sequence = (
             winning_actions if winning_actions is not None
@@ -227,18 +267,19 @@ class MonteCarloTreeSearch:
             self.step(action)
         result = self.env.metric_values()
         result["iterations"] = iterations
+        result["model_steps"] = self.model_steps
         return result
 
-    def _path_to(self, node: Node) -> list[Action]:
-        # odtwarzalne, bo MD2 jest deterministyczny
-        actions: list[Action] = []
+    def _path_to(self, node: Node) -> list[Hashable]:
+        # odtwarzalne, bo `GameState.step` jest deterministyczny
+        actions: list[Hashable] = []
         current = node
         while current.parent is not None:
             actions.append(current.action)
             current = current.parent
         return list(reversed(actions))
 
-    def _fallback_sequence(self, persona: str, mode: str) -> list[Action]:
+    def _fallback_sequence(self, persona: Any, mode: str) -> list[Hashable]:
         """Sekwencja odgrywana po wyczerpaniu budzetu bez wygranej (sekcja V: "best sequence").
 
         utility - wezel o najwyzszej utility persony; mean / visits - zejscie zachlanne.
@@ -252,29 +293,29 @@ class MonteCarloTreeSearch:
             return self._greedy_descent(lambda node: float(node.visits))
         raise ValueError(f"Nieznany fallback {mode!r}; oczekiwano {FALLBACKS}")
 
-    def _greedy_descent(self, key) -> list[Action]:
+    def _greedy_descent(self, key) -> list[Hashable]:
         """Zejscie zachlanne od korzenia po `key` do pierwszego wezla bez dzieci."""
 
-        actions: list[Action] = []
+        actions: list[Hashable] = []
         node = self.root
         while node.children:
             node = max(node.children.values(), key=key)
             actions.append(node.action)
         return actions
 
-    def _best_utility_node_sequence(self, persona: str) -> list[Action]:
+    def _best_utility_node_sequence(self, persona: Any) -> list[Hashable]:
         """Sciezka do wezla o najwyzszej utility persony (eq. 2-5) na jego stanie.
 
         Remis rozstrzyga krotsza sciezka, bo eq. 2-5 karza kazdy krok (-0,01*ST).
         """
 
         best_node = self.root
-        best_score = utility(persona, self.root.env)
+        best_score = self.utility(persona, self.root.env)
         best_depth = 0
         stack: list[tuple[Node, int]] = [(self.root, 0)]
         while stack:
             node, depth = stack.pop()
-            score = utility(persona, node.env)
+            score = self.utility(persona, node.env)
             if score > best_score or (score == best_score and depth < best_depth):
                 best_node, best_score, best_depth = node, score, depth
             for child in node.children.values():

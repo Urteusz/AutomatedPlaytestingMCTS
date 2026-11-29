@@ -1,3 +1,4 @@
+import copy
 import math
 import random
 import tempfile
@@ -6,7 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.minidungeons.domain import Action, MiniDungeon
+from src.minidungeons.domain.expression import TERMINAL_ORDER, terminal_values
 from src.minidungeons.domain.mcts import MonteCarloTreeSearch, Node, TreeSpec
+from src.minidungeons.domain.md2_search import MiniDungeonSearch
 from src.minidungeons.domain.personas import utility
 from src.minidungeons.domain.selection_policy import EvolvedPolicy, UCB1Policy
 
@@ -73,7 +76,7 @@ class MctsPhaseTests(unittest.TestCase):
 
     def test_rollout_leaves_node_unchanged_and_returns_persona_utility(self) -> None:
         map_path = self.make_map("#####", "#E.X#", "#####")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
         node_state = agent.env.state_key()
 
         value, terminals = agent.rollout(agent.env, "runner", PreferEastRandom(), depth=10)
@@ -91,7 +94,7 @@ class MctsPhaseTests(unittest.TestCase):
 
     def test_backpropagation_updates_every_ancestor_and_visit_invariants(self) -> None:
         map_path = self.make_map("#####", "#E.X#", "#####")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
         root = agent.root
         child = root.expand(random.Random(0))
 
@@ -130,7 +133,7 @@ class MctsPhaseTests(unittest.TestCase):
         """
 
         map_path = self.make_map("#####", "#E.X#", "#####")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
 
         with (
             patch.object(agent, "rollout", return_value=(0.0, None)),
@@ -152,7 +155,7 @@ class MctsPhaseTests(unittest.TestCase):
 
         # wyjscie zamurowane, wiec partia musi przejsc przez sekwencje awaryjna
         map_path = self.make_map("#######", "#E..r#X", "#######")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
         result = agent.play_single_tree("treasure_collector", time_limit_s=None,
                                         max_iterations=400, seed=0)
 
@@ -162,7 +165,7 @@ class MctsPhaseTests(unittest.TestCase):
 
     def test_single_tree_stops_for_explicit_winning_tree_node(self) -> None:
         map_path = self.make_map("####", "#EX#", "####")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
 
         result = agent.play_single_tree("runner", time_limit_s=1.0, seed=0)
 
@@ -188,7 +191,7 @@ class MctsPhaseTests(unittest.TestCase):
 
     def test_single_tree_stops_when_the_whole_tree_is_exhausted(self) -> None:
         map_path = self.make_map("####", "#EX#", "####")
-        agent = MonteCarloTreeSearch(map_path)
+        agent = MiniDungeonSearch(map_path)
 
         result = agent.play_single_tree("runner", time_limit_s=5.0, seed=0)
 
@@ -197,7 +200,7 @@ class MctsPhaseTests(unittest.TestCase):
         self.assertTrue(result["reached_exit"])
 
     def test_search_returns_action_with_best_average_utility(self) -> None:
-        agent = MonteCarloTreeSearch(
+        agent = MiniDungeonSearch(
             self.make_map("#####", "#E.X#", "#####")
         )
 
@@ -219,7 +222,7 @@ class SearchBudgetTests(unittest.TestCase):
         self.map_path = path
 
     def test_iteration_budget_caps_the_loop(self) -> None:
-        agent = MonteCarloTreeSearch(self.map_path)
+        agent = MiniDungeonSearch(self.map_path)
 
         result = agent.play_single_tree(
             "runner", time_limit_s=None, seed=0, max_iterations=5
@@ -233,7 +236,7 @@ class SearchBudgetTests(unittest.TestCase):
         docs/rules/decisions.md o determinizmie."""
 
         runs = [
-            MonteCarloTreeSearch(self.map_path).play_single_tree(
+            MiniDungeonSearch(self.map_path).play_single_tree(
                 "runner", time_limit_s=None, seed=0, max_iterations=200
             )
             for _ in range(3)
@@ -243,7 +246,7 @@ class SearchBudgetTests(unittest.TestCase):
         self.assertEqual(runs[1], runs[2])
 
     def test_whichever_budget_runs_out_first_stops_the_search(self) -> None:
-        agent = MonteCarloTreeSearch(self.map_path)
+        agent = MiniDungeonSearch(self.map_path)
 
         with patch(
             "src.minidungeons.domain.mcts.time.perf_counter",
@@ -256,8 +259,32 @@ class SearchBudgetTests(unittest.TestCase):
         # czas skonczyl sie przed iteracjami, mimo hojnego max_iterations
         self.assertEqual(2, result["iterations"])
 
+    def test_step_budget_counts_every_model_step(self) -> None:
+        """Licznik = wszystkie `step` silnika w budowie drzewa; budzet przekroczony
+        najwyzej o jedna iteracje (ekspansja + rollout 10)."""
+
+        calls = 0
+        original = MiniDungeon.step
+
+        def counted(game, action):
+            nonlocal calls
+            calls += 1
+            return original(game, action)
+
+        agent = MiniDungeonSearch(self.map_path)
+        with patch.object(MiniDungeon, "step", counted):
+            agent._build_tree("runner", random.Random(0), None, None, 100)
+        self.assertEqual(calls, agent.model_steps)
+        self.assertGreaterEqual(agent.model_steps, 100)
+        self.assertLess(agent.model_steps, 100 + 11)
+
+        result = MiniDungeonSearch(self.map_path).play_single_tree(
+            "runner", time_limit_s=None, seed=0, max_steps=100
+        )
+        self.assertEqual(agent.model_steps, result["model_steps"])
+
     def test_search_without_any_budget_is_rejected(self) -> None:
-        agent = MonteCarloTreeSearch(self.map_path)
+        agent = MiniDungeonSearch(self.map_path)
 
         with self.assertRaises(ValueError):
             agent.play_single_tree("runner", time_limit_s=None, seed=0)
@@ -274,29 +301,75 @@ class TreeSpecTests(unittest.TestCase):
         self.map_path = path
 
     def test_ucb1_does_not_pay_for_table_one_variables(self) -> None:
-        agent = MonteCarloTreeSearch(self.map_path, policy=UCB1Policy())
+        agent = MiniDungeonSearch(self.map_path, policy=UCB1Policy())
 
         self.assertFalse(agent.spec.collect_terminals)
         self.assertIsNone(agent.root.terminal_sums)
 
     def test_evolved_policy_requirements_reach_the_nodes(self) -> None:
         policy = EvolvedPolicy("PE + Rbar", pe_mode="graded")
-        agent = MonteCarloTreeSearch(self.map_path, policy=policy)
+        agent = MiniDungeonSearch(self.map_path, policy=policy)
 
-        self.assertEqual(
-            TreeSpec(collect_terminals=True, pe_mode="graded"),
-            agent.spec,
-        )
+        self.assertEqual(TreeSpec(len(TERMINAL_ORDER)), agent.spec)
         self.assertIsNotNone(agent.root.terminal_sums)
+        self.assertEqual(terminal_values(agent.env, pe_mode="graded"), agent.terminals(agent.env))
 
     def test_children_inherit_the_spec_of_their_parent(self) -> None:
-        spec = TreeSpec(collect_terminals=True, pe_mode="graded")
+        spec = TreeSpec(len(TERMINAL_ORDER))
         parent = Node(MiniDungeon(self.map_path), None, None, spec)
 
         child = parent.expand(random.Random(0))
 
         self.assertIs(spec, child.spec)
         self.assertIsNotNone(child.terminal_sums)
+
+
+class Corridor:
+    """Najmniejsza gra spoza MD2: korytarz 0..length, wygrana na koncu."""
+
+    def __init__(self, length: int = 4, limit: int = 12) -> None:
+        self.length, self.limit = length, limit
+        self.position = self.steps = 0
+        self.done = False
+
+    @property
+    def won(self) -> bool:
+        return self.position == self.length
+
+    def legal_actions(self) -> tuple[int, ...]:
+        return () if self.done else (-1, 1)
+
+    def step(self, action: int) -> None:
+        self.position = max(0, self.position + action)
+        self.steps += 1
+        self.done = self.won or self.steps >= self.limit
+
+    def clone(self) -> "Corridor":
+        return copy.copy(self)
+
+    def metric_values(self) -> dict[str, object]:
+        return {"position": self.position, "steps": self.steps, "won": self.won}
+
+
+class GenericGameTests(unittest.TestCase):
+    """MCTS nie zna MD2 - wystarczy obiekt z interfejsem `GameState`."""
+
+    @staticmethod
+    def progress(persona: str, state: Corridor) -> float:
+        return state.position / state.length
+
+    def test_any_game_with_the_protocol_can_be_searched(self) -> None:
+        agent = MonteCarloTreeSearch(Corridor(), self.progress)
+
+        result = agent.play_single_tree("any", time_limit_s=None, max_iterations=500)
+
+        self.assertTrue(agent.from_tree)
+        self.assertTrue(result["won"])
+        self.assertEqual(4, sum(agent.played))
+
+    def test_policy_needing_terminals_requires_a_terminal_function(self) -> None:
+        with self.assertRaises(ValueError):
+            MonteCarloTreeSearch(Corridor(), self.progress, EvolvedPolicy("Rbar"))
 
 
 if __name__ == "__main__":
