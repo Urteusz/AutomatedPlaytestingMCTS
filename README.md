@@ -9,8 +9,12 @@ jest zamrożony; modułem badawczym jest MCTS.
 1. `MiniDungeon` czyta plik mapy oraz reguły z JSON i buduje stan początkowy.
 2. `MiniDungeon.step()` wykonuje akcję bohatera, a potem deterministyczne tury NPC.
 3. Stan udostępnia `legal_actions()`, `clone()`, `state_key()` i metryki gry.
-4. `MonteCarloTreeSearch` buduje drzewo na klonach stanu, a liście ocenia
-   funkcją użyteczności wybranej persony. Kryterium zejścia dostarcza
+4. `MonteCarloTreeSearch` (`domain/mcts.py`) nie zna MiniDungeons: działa na
+   dowolnym obiekcie z interfejsem `GameState` (`legal_actions()`, `step()`,
+   `clone()`, `done`, `won`, `metric_values()`), a utility persony i terminale
+   tree policy dostaje z zewnątrz. `MiniDungeonSearch` (`domain/md2_search.py`)
+   podpina pod niego MD2: mapę z pliku, persony, zmienne Tabeli I i ślad bohatera.
+   Drzewo powstaje na klonach stanu, a liście ocenia funkcja użyteczności persony. Kryterium zejścia dostarcza
    `domain/selection_policy` — UCB1 albo formuła wyewoluowana przez GP.
 5. `cli/mcts_experiment` definiuje pojedynczą próbę, a `experiment_runner`
    rozdziela je na procesy i zapisuje wznawialny CSV. Obowiązujące wyniki liczy
@@ -206,7 +210,17 @@ Sama Tabela II z jednego CSV:
 Wynik zależy od czterech konwencji (PE w tree policy, PE w użyteczności, IC,
 sekwencja awaryjna) i od tego, czy BFS do wyjścia zna portale. Wszystkie pliki
 w `data/results/` policzył `scripts/final_experiment.py`, który zapisuje je
-w kolumnie `search_policy`. Baseline i ewoluowane GP w tej samej konwencji:
+w kolumnie `search_policy`.
+
+Obowiązujące konwencje (`pe=normalized`, `upe=normalized`, `ic=mean3`,
+`fallback=visits`, `pe_portals=off`) są w jednym miejscu, `domain/md2_search.STANDARD`,
+i są domyślne we wszystkich narzędziach: `cli/evolve` (a przez to
+`native/evolve_native.py`), `final_experiment.py`, `native_budget.py`, `select_runs.py`,
+`cli/mcts_experiment` i `rl/train`. Plik formuł niesie komplet konwencji, w których
+formuły wyewoluowano, i `mcts_experiment --policy ours` gra właśnie w nich. Wznowienie
+ewolucji albo eksperymentu w innych konwencjach niż już zapisane kończy się błędem.
+Baseline i ewoluowane GP w tej samej konwencji (flagi są tu domyślne, podane dla
+czytelności):
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\final_experiment.py --tag UCB1_BFS --policy ucb1 --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ucb1_bfs.csv
@@ -250,11 +264,18 @@ Zwycięskie formuły przepisuje się do pliku polityk osobnym wywołaniem:
 ```
 
 Wybór spośród trzech uruchomień idzie po głównej metryce persony, nie po
-fitnessie — tak jak w artykule. Po `--promote` wyewoluowane persony gra się tym
-samym eksperymentem co baseline, przełącznikiem `--policy ours`.
+fitnessie — tak jak w artykule. `--promote` zapisuje formuły razem z konwencjami
+ewolucji, a `--policy ours` gra je tym samym eksperymentem co baseline, w tych
+konwencjach.
 
 Ewolucja na porcie C++ (te same argumenty, ok. 60× szybciej):
 `.venv\Scripts\python.exe native\evolve_native.py --workers 12`.
+
+Mapy z generatora (`domain/mapgen.py`) są dla obu metod zwykłą mapą o nazwie `genN`
+(N = ziarno): `engine.read_map` buduje je dla silnika Pythona, portu C++ i PPO.
+`--generated K` dokłada do map treningowych K nowych map w każdej generacji, tak jak PPO
+z `--generated` dostaje nową mapę w każdym epizodzie; `--maps` przyjmuje też stałe `genN`.
+Proporcja PPO (25% benchmark, 75% generator) to `--generated 18` przy 6 mapach.
 
 ## Port C++ (`native/`)
 
@@ -278,7 +299,7 @@ szybszy kod dałby tam więcej węzłów, a nie ten sam pomiar szybciej.
 w konwencji MCTS (+ opcjonalny bonus za wyjście), obserwacja to wycinek 39×39
 wokół bohatera, nielegalne akcje maskuje MaskablePPO. Opcje: maska pętli
 (`--max-wait`), tarcza przed śmiercią (`--shield`), symetrie map (`--augment`),
-mapy z generatora (`--generated`, `rl/mapgen.py`), kompas do potworów, skarbów
+mapy z generatora (`--generated`, `domain/mapgen.py`), kompas do potworów, skarbów
 i mikstur (`--compass`, kanały odległości BFS jak PE do wyjścia). `model.zip` to punkt
 kontrolny z najwyższą użytecznością na mapach treningowych, `--resume` dotrenowuje.
 
@@ -292,7 +313,24 @@ treningowych GP). Ocena: 11 map × 50 prób, akcje próbkowane i argmax
 (`rl_eval/ppo_gen_{sample,argmax}_<persona>.csv`, scalone przez
 `scripts/merge_ppo_eval.py` do `ppo_gen_{sample,argmax}.csv`). Pozostałe warianty
 (6 map, 11 map, bonus 0,25, kompas) są w `archive/`. Ślady partii obejrzy
-`frontend/replay.py`.
+`frontend/replay.py`. `domain/mapgen.py` bierze wymiary, gęstość i liczby obiektów tylko
+z 6 map treningowych (do 24.11.2026 wymiary i gęstość szły z 11 map — tak uczony jest
+`ppo_gen`).
+
+## Koszt w krokach modelu
+
+`model_steps` to liczba wywołań `step` na kopii stanu (zaglądanie w przyszłość, bez ruchów
+samej partii). To statystyka opisowa kosztu, a nie budżet porównania metod: równy budżet
+nie mówi nic o jakości, dopóki żadna metoda nie jest wypłaszczona. Porównanie metod
+w krokach (dawna tabela B) leży w `archive/kod_usuniety/tabela_b_kroki/`, jego wyniki
+w `archive/stare-wyniki/porzadki_2026-11-29/budzet_krokow/`.
+
+- **MCTS**: `MonteCarloTreeSearch.model_steps` liczy ekspansje i kroki rolloutów; port C++
+  liczy to samo bit w bit (`native/difftest.py`). Kolumna w `native_budget.py`.
+- **PPO**: `MiniDungeonsEnv.model_steps` liczy podgląd tarczy i maski pętli; kolumna
+  w `rl/evaluate.py`.
+
+Koszt treningu dla porządku: ewolucja GP to ok. 10⁹ kroków na run, trening PPO ok. 7·10⁶.
 
 ## Okno: gra, odtwarzacz, heatmapa
 
@@ -335,6 +373,7 @@ Konwencje heatmapy:
 
 ```python
 from src.minidungeons.domain import MiniDungeon
+from src.minidungeons.domain.md2_search import MiniDungeonSearch
 from src.minidungeons.domain.mcts import MonteCarloTreeSearch
 
 # samo środowisko
@@ -343,8 +382,12 @@ child = state.clone()
 child.step(child.legal_actions()[0])
 
 # agent MCTS na jednej mapie
-agent = MonteCarloTreeSearch("data/maps/md2/benchmark/map04.txt")
+agent = MiniDungeonSearch("data/maps/md2/benchmark/map04.txt")
 metrics = agent.play_single_tree("runner", time_limit_s=30.0, seed=0)
+
+# własna gra: obiekt z legal_actions/step/clone/done/won/metric_values
+agent = MonteCarloTreeSearch(my_game, utility=lambda persona, state: state.score)
+metrics = agent.play_single_tree("gracz", time_limit_s=None, max_iterations=10_000)
 ```
 
 ## Dwie nazwy tego samego pakietu
