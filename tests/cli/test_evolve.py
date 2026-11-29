@@ -8,14 +8,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from src.minidungeons.cli import evolve
 from src.minidungeons.cli.evolve import (
     PooledFitness,
     best_per_persona,
     format_duration,
+    generated_maps,
     load_runs,
     save_runs,
 )
+from src.minidungeons.domain.md2_search import STANDARD
 from src.minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR, PROJECT_ROOT
 
 # `cli/evolve.py` importuje `minidungeons.*`, a `isinstance` w `to_infix` nie rozpoznaje
@@ -74,14 +78,49 @@ class PooledFitnessTests(unittest.TestCase):
         self.assertEqual(persona, "runner")
         self.assertTrue(Path(map_path).exists())
         self.assertEqual((seed, iterations, pe_mode), (0, 10, "graded"))
-        self.assertEqual((utility_pe, ic_mode, fallback), ("manhattan", "mean3", "visits"))
-        self.assertEqual(pe_portals, "off")
+        self.assertEqual((utility_pe, ic_mode, fallback, pe_portals),
+                         tuple(STANDARD[key] for key in ("utility_pe", "ic_mode", "fallback",
+                                                         "pe_portals")))
 
         signature = inspect.signature(evaluate_playthrough)
         self.assertEqual(len(task), len(signature.parameters))
 
+    def test_generated_maps_are_new_in_every_generation(self) -> None:
+        """`--generated`: mapy treningowe stale, mapy z generatora losowane co generacje."""
+
+        fitness = PooledFitness(
+            "runner", [MD2_BENCHMARK_DIR / "map01.txt"], seeds=(0,), max_iterations=10,
+            pe_mode="graded", workers=1, generated=2, map_seed=5,
+        )
+
+        def fake_pool(_function, tasks, *, workers, on_result):
+            for task in tasks:
+                on_result({"formula": task[0], "map": Path(task[2]).stem, "seed": task[3],
+                           "utility": 0.0, "core": 0.0})
+            return False
+
+        seen = []
+        with mock.patch.object(evolve, "run_in_pool", side_effect=fake_pool):
+            for _ in range(2):
+                fitness.scores([parse("PE")])
+                seen.append(set(fitness.map_paths))
+        for maps in seen:
+            self.assertIn("map01", maps)
+            self.assertEqual(len(maps), 3)
+            self.assertTrue(all(name.startswith("gen") for name in maps - {"map01"}))
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(set(generated_maps(5, 1, 2)) | {"map01"}, seen[0])
+
 
 class RunEvolutionConventionTests(unittest.TestCase):
+    def test_defaults_are_the_standard_conventions(self) -> None:
+        """Regresja: `evolve` bez flag liczyl PE manhattan zamiast obowiazujacego BFS."""
+
+        from src.minidungeons.cli.evolve import build_parser
+
+        args = build_parser().parse_args([])
+        self.assertEqual({key: getattr(args, key) for key in STANDARD}, dict(STANDARD))
+
     def test_cli_conventions_reach_the_fitness(self) -> None:
         """Regresja: `run_evolution` gubil --utility-pe/--ic-mode/--fallback i liczyl domyslne."""
 
@@ -102,7 +141,7 @@ class RunEvolutionConventionTests(unittest.TestCase):
         args = argparse.Namespace(
             seeds_per_map=1, iterations=10, pe_mode="normalized", workers=1,
             utility_pe="normalized", ic_mode="combined", fallback="utility", pe_portals="on",
-            seed=0,
+            seed=0, generated=0,
         )
         with mock.patch.object(evolve, "PooledFitness", side_effect=fake):
             with self.assertRaises(Stop):
@@ -202,9 +241,16 @@ class EvolveCliTests(unittest.TestCase):
         self.run_cli("--promote")
         promoted = json.loads(self.policies.read_text(encoding="utf-8"))
         self.assertEqual(promoted["policies"]["runner"], entry["formula"])
-        # domyslny pe_mode musi byc konwencja ramienia oceniajacego
-        self.assertEqual(promoted["pe_mode"], "manhattan")
+        # plik formul niesie komplet konwencji ewolucji; bez flag to obowiazujace
+        self.assertEqual({key: promoted[key] for key in STANDARD}, dict(STANDARD))
         parse(promoted["policies"]["runner"])  # formula musi byc czytelna dla EvolvedPolicy
+
+    def test_resume_in_other_conventions_is_refused(self) -> None:
+        self.run_cli("--runs", "1")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.run_cli("--runs", "2", "--pe-portals", "on")
+        self.assertIn("innych konwencjach", caught.exception.stderr)
+        self.assertEqual(len(json.loads(self.out.read_text(encoding="utf-8"))["runs"]), 1)
 
     def test_restart_discards_previous_runs(self) -> None:
         self.run_cli("--runs", "1")
