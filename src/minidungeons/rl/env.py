@@ -33,6 +33,7 @@ from minidungeons.domain.engine import (
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
 from minidungeons.domain.md2_search import STANDARD
 from minidungeons.domain.personas import PERSONA_NAMES, utility_from_metrics
+from minidungeons.domain.splits import RESERVED, SEED_LIMIT
 from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR
 
 Cell = tuple[int, int]
@@ -365,7 +366,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
 
     def _draw_map_name(self) -> str:
         if self.generated and self.np_random.random() < self.generated:
-            return f"gen{int(self.np_random.integers(2**31))}"
+            return f"gen{int(self.np_random.integers(RESERVED, SEED_LIMIT))}"
         name = self.map_names[int(self.np_random.integers(len(self.map_names)))]
         if not self.augment:
             return name

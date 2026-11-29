@@ -1,4 +1,7 @@
-"""Ocena wytrenowanych modeli PPO w protokole MCTS: 11 map x `--trials` prob na persone.
+"""Ocena wytrenowanych modeli PPO w protokole MCTS: mapy x `--trials` prob na persone.
+
+Domyslnie 11 map benchmarku; `--maps` zaweza je (np. do testowych), `--test-generated N`
+dolacza N map testowych `genN` z `domain/splits.py` - tych samych co w ocenie MCTS.
 
 CSV ma schemat `ucb1_bfs.csv` (plus `decision_ms` i `model_steps` - kroki modelu gry
 zuzyte przez tarcze i maske petli, waluta budzetu wspolna z MCTS), obok idzie `*_paths.jsonl`,
@@ -25,10 +28,11 @@ import torch
 from sb3_contrib import MaskablePPO
 
 from minidungeons.domain.personas import PERSONA_NAMES
+from minidungeons.domain.splits import test_generated_maps
 from minidungeons.infrastructure.paths import RESULTS_DIR
 from minidungeons.infrastructure.traces import trace_path_for, trace_record, write_trace
 from minidungeons.rl.env import MiniDungeonsEnv
-from minidungeons.rl.train import ALL_MAPS, env_options
+from minidungeons.rl.train import env_options
 
 FIELDS = (
     "persona",
@@ -50,11 +54,13 @@ FIELDS = (
     "decision_ms",
 )
 
-Job = tuple[str, str, int, int | None, bool]  # wariant, persona, proby, tarcza, argmax
+BENCHMARK_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
+# wariant, persona, proby, tarcza, argmax, mapy
+Job = tuple[str, str, int, int | None, bool, tuple[str, ...]]
 
 
 def evaluate_persona(job: Job) -> tuple[list[dict], list[dict]]:
-    variant, persona, trials, shield, deterministic = job
+    variant, persona, trials, shield, deterministic, maps = job
     torch.set_num_threads(1)
     model_dir = RESULTS_DIR / variant / persona
     model = MaskablePPO.load(model_dir / "model", device="cpu")
@@ -63,11 +69,11 @@ def evaluate_persona(job: Job) -> tuple[list[dict], list[dict]]:
     options.pop("bonus", None)
     if shield is not None:
         options["shield"] = shield
-    env = MiniDungeonsEnv(persona, ALL_MAPS, **options)
+    env = MiniDungeonsEnv(persona, BENCHMARK_MAPS, **options)
     label = policy_label(variant, options, deterministic)
     rows = []
     traces = []
-    for map_name in ALL_MAPS:
+    for map_name in maps:
         for trial in range(trials):
             row, actions, path = play_trial(model, env, map_name, trial, deterministic)
             rows.append({"persona": persona, "map": map_name, "trial": trial,
@@ -138,6 +144,9 @@ def main() -> None:
     parser.add_argument("--variant", required=True, help="katalog w data/results z modelami")
     parser.add_argument("--personas", nargs="*", choices=PERSONA_NAMES, default=list(PERSONA_NAMES))
     parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument("--maps", nargs="*", default=list(BENCHMARK_MAPS))
+    parser.add_argument("--test-generated", type=int, default=0,
+                        help="dolacz tyle map testowych genN z domain/splits.py")
     parser.add_argument("--shield", type=int, default=None,
                         help="glebokosc tarczy przed smiercia; domyslnie z config.json")
     parser.add_argument("--deterministic", action="store_true", help="argmax zamiast probkowania")
@@ -145,7 +154,8 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.out or RESULTS_DIR / f"{args.variant}_eval.csv"
-    jobs = [(args.variant, persona, args.trials, args.shield, args.deterministic)
+    maps = (*args.maps, *test_generated_maps(args.test_generated))
+    jobs = [(args.variant, persona, args.trials, args.shield, args.deterministic, maps)
             for persona in args.personas]
     if len(jobs) == 1:  # bez puli: drugi proces z torchem to kolejne ~3 GB pamieci
         results = [evaluate_persona(jobs[0])]

@@ -11,6 +11,7 @@ import argparse
 import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,13 +19,14 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from minidungeons.domain.engine import Conventions  # noqa: E402
+from minidungeons.domain.engine import Conventions, generated_seed  # noqa: E402
 from minidungeons.domain.md2_search import STANDARD, MiniDungeonSearch  # noqa: E402
 from minidungeons.domain.personas import PERSONA_NAMES  # noqa: E402
 from minidungeons.domain.selection_policy import (  # noqa: E402
     UCB1Policy,
     evolved_policy_for,
 )
+from minidungeons.domain.splits import test_generated_maps  # noqa: E402
 from minidungeons.infrastructure.experiment_runner import (  # noqa: E402
     CsvSchema,
     configure_parent_interrupts,
@@ -159,6 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--personas", nargs="*", default=list(PERSONA_NAMES))
     parser.add_argument("--maps", nargs="*", default=None)
+    parser.add_argument("--test-generated", type=int, default=0,
+                        help="dolacz tyle map testowych genN z domain/splits.py")
     # konwencje: domyslnie obowiazujace (md2_search.STANDARD)
     parser.add_argument("--pe-mode", choices=("binary", "normalized", "manhattan", "graded"),
                         default=STANDARD["pe_mode"])
@@ -178,12 +182,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def select_maps(names: list[str] | None) -> list[Path]:
+def select_maps(names: Sequence[str] | None, generated: int = 0) -> list[Path]:
+    """Mapy benchmarku (wszystkie albo wybrane), `genN` z `names` i `generated` map
+    testowych z generatora (`domain/splits.py`)."""
+
     map_paths = sorted(MD2_BENCHMARK_DIR.glob("map??.txt"))
-    if not names:
-        return map_paths
-    requested = set(names)
-    return [path for path in map_paths if path.stem in requested]
+    if names:
+        map_paths = [path for path in map_paths if path.stem in set(names)]
+    extra = [name for name in names or () if generated_seed(name) is not None]
+    return map_paths + [Path(name) for name in (*extra, *test_generated_maps(generated))]
 
 
 def build_tasks(args: argparse.Namespace, map_paths: list[Path]) -> list[tuple]:
@@ -219,7 +226,7 @@ def main() -> None:
     output = args.out or ROOT / "data" / "results" / f"final_{args.tag}.csv"
     traces = args.traces or trace_path_for(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    tasks = build_tasks(args, select_maps(args.maps))
+    tasks = build_tasks(args, select_maps(args.maps, args.test_generated))
 
     # proba jest gotowa dopiero, gdy ma i wiersz CSV, i slad
     existing = {} if args.restart else load_results(output, SCHEMA)

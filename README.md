@@ -277,6 +277,16 @@ Mapy z generatora (`domain/mapgen.py`) są dla obu metod zwykłą mapą o nazwie
 z `--generated` dostaje nową mapę w każdym epizodzie; `--maps` przyjmuje też stałe `genN`.
 Proporcja PPO (25% benchmark, 75% generator) to `--generated 18` przy 6 mapach.
 
+### Podział map i trening do wypłaszczenia
+
+`domain/splits.py` dzieli mapy tak samo dla GP i PPO: trening to mapy 1, 2, 3, 4, 7, 10
+i generator (ziarna od 100 000 wzwyż), walidacja to `gen0…gen29`, test to mapy 5, 6, 8,
+9, 11 i `gen50000…`. Obie metody co generację / co `--eval-every` kroków grają na
+walidacji, kończą trening, gdy przez `--patience` pomiarów nie poprawi się ona o
+`--min-delta`, i zwracają punkt najlepszy na walidacji (`--generations` i
+`--timesteps` to tylko górne limity). Ocena końcowa: `--maps map05 map06 map08 map09
+map11 --test-generated N` w `mcts_experiment`, `final_experiment` i `rl.evaluate`.
+
 ## Port C++ (`native/`)
 
 Silnik MD2, MCTS (UCB1 i formuły GP), parser formuł i fitness w C++, wołane
@@ -301,10 +311,10 @@ wokół bohatera, nielegalne akcje maskuje MaskablePPO. Opcje: maska pętli
 (`--max-wait`), tarcza przed śmiercią (`--shield`), symetrie map (`--augment`),
 mapy z generatora (`--generated`, `domain/mapgen.py`), kompas do potworów, skarbów
 i mikstur (`--compass`, kanały odległości BFS jak PE do wyjścia). `model.zip` to punkt
-kontrolny z najwyższą użytecznością na mapach treningowych, `--resume` dotrenowuje.
+kontrolny z najwyższą użytecznością na mapach walidacyjnych, `--resume` dotrenowuje.
 
 ```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.rl.train --persona runner --timesteps 6000000 --shield 2 --generated 0.75 --out data\results\ppo_gen
+.\.venv\Scripts\python.exe -m src.minidungeons.rl.train --persona runner --shield 2 --generated 0.75 --seed 0 --out data\results\ppo_gen_s0
 .\.venv\Scripts\python.exe -m src.minidungeons.rl.evaluate --variant ppo_gen --personas runner --deterministic --out data\results\rl_eval\ppo_gen_argmax_runner.csv
 ```
 

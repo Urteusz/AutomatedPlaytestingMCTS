@@ -112,6 +112,34 @@ class PooledFitnessTests(unittest.TestCase):
         self.assertEqual(set(generated_maps(5, 1, 2)) | {"map01"}, seen[0])
 
 
+class EarlyStoppingTests(unittest.TestCase):
+    def test_run_stops_on_a_validation_plateau_and_keeps_the_best_formula(self) -> None:
+        import argparse
+
+        def flat_pool(_function, tasks, *, workers, on_result):
+            for task in tasks:
+                on_result({"formula": task[0], "map": Path(task[2]).stem, "seed": task[3],
+                           "utility": 0.0, "core": 0.0})
+            return False
+
+        args = argparse.Namespace(
+            seeds_per_map=1, iterations=10, pe_mode="normalized", workers=1, seed=0,
+            generated=0, generations=50, population=4, islands=2, elitism=0.15,
+            mutation=0.1, runs=1, val_maps=2, val_seeds=1, patience=3, min_delta=0.01,
+            **{key: STANDARD[key] for key in ("utility_pe", "ic_mode", "fallback",
+                                              "pe_portals")},
+        )
+        rows = []
+        with mock.patch.object(evolve, "run_in_pool", side_effect=flat_pool):
+            entry = evolve.run_evolution(
+                "runner", 0, args, [MD2_BENCHMARK_DIR / "map01.txt"], rows.append)
+        self.assertEqual(entry["generations"], 4)
+        self.assertEqual(entry["best_generation"], 1)
+        self.assertEqual(entry["selected_on"], "validation")
+        self.assertEqual(entry["formula"], rows[0]["formula"])
+        self.assertEqual([row["val_utility"] for row in rows], [0.0] * 4)
+
+
 class RunEvolutionConventionTests(unittest.TestCase):
     def test_defaults_are_the_standard_conventions(self) -> None:
         """Regresja: `evolve` bez flag liczyl PE manhattan zamiast obowiazujacego BFS."""
@@ -214,7 +242,8 @@ class EvolveCliTests(unittest.TestCase):
                 sys.executable, "-m", "src.minidungeons.cli.evolve",
                 "--personas", "runner", "--generations", "2", "--population", "4",
                 "--islands", "2", "--iterations", "20", "--maps", "map01",
-                "--workers", "1", "--log", str(self.log), "--out", str(self.out),
+                "--workers", "1", "--val-maps", "1", "--val-seeds", "1",
+                "--log", str(self.log), "--out", str(self.out),
                 "--policies-out", str(self.policies), *extra,
             ],
             cwd=PROJECT_ROOT, check=True, capture_output=True, text=True, encoding="utf-8",

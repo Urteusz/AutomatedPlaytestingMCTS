@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import tempfile
 import unittest
@@ -83,20 +84,37 @@ class FirstLegalModel:
 
 
 class BestCheckpointTests(unittest.TestCase):
-    def test_model_is_the_best_checkpoint_on_training_maps(self) -> None:
+    def make(self, folder: str, patience: int = 0) -> CurveCallback:
+        env = MiniDungeonsEnv("runner", maps=("map01",), max_steps=20)
+        return CurveCallback(env, every=10, path=Path(folder) / "curve.csv",
+                             val_maps=("gen0",), patience=patience, min_delta=0.01)
+
+    def test_model_is_the_best_checkpoint_on_validation_maps(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            env = MiniDungeonsEnv("runner", maps=("map08",), max_steps=20)
-            callback = CurveCallback(env, every=10, path=Path(folder) / "curve.csv")
+            callback = self.make(folder)
             model = FirstLegalModel()
             callback.model = model
             callback.evaluate()
             self.assertEqual(model.saved, ["model_last", "model"])
+            with (Path(folder) / "curve.csv").open(encoding="utf-8") as handle:
+                self.assertEqual([row["map"] for row in csv.DictReader(handle)],
+                                 ["map01", "gen0"])
             best = json.loads((Path(folder) / "best.json").read_text(encoding="utf-8"))
-            callback.best = best["train_utility"] + 1.0
+            callback.best = best["val_utility"] + 1.0
             callback.evaluate()
             self.assertEqual(model.saved[2:], ["model_last"])
-            resumed = CurveCallback(env, every=10, path=Path(folder) / "curve.csv")
-            self.assertEqual(resumed.best, best["train_utility"])
+            self.assertEqual(callback.stale, 1)
+            self.assertEqual(self.make(folder).best, best["val_utility"])
+
+    def test_training_stops_after_patience_evaluations_without_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            callback = self.make(folder, patience=2)
+            callback.model = FirstLegalModel()
+            steps = []
+            for timesteps in (0, 10, 20):
+                callback.num_timesteps = timesteps
+                steps.append(callback._on_step())
+            self.assertEqual(steps, [True, True, False])
 
 
 class ConfigTests(unittest.TestCase):

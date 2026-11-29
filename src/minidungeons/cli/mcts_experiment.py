@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import IO
 
+from minidungeons.domain.engine import generated_seed
 from minidungeons.domain.md2_search import (
     STANDARD,
     MiniDungeonSearch,
@@ -24,6 +25,7 @@ from minidungeons.domain.selection_policy import (
     UCB1Policy,
     evolved_policy_for,
 )
+from minidungeons.domain.splits import test_generated_maps
 from minidungeons.infrastructure.experiment_runner import (
     CsvSchema,
     ResultKey,
@@ -215,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--time-limit", type=float, default=300.0)
     parser.add_argument("--personas", nargs="*", default=list(PERSONA_NAMES))
     parser.add_argument("--maps", nargs="*", default=None)
+    parser.add_argument("--test-generated", type=int, default=0,
+                        help="dolacz tyle map testowych genN z domain/splits.py")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument(
         "--policy",
@@ -269,12 +273,15 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("--workers musi wynosic co najmniej 1")
 
 
-def select_maps(names: Sequence[str] | None) -> list[Path]:
+def select_maps(names: Sequence[str] | None, generated: int = 0) -> list[Path]:
+    """Mapy benchmarku (wszystkie albo wybrane), `genN` z `names` i `generated` map
+    testowych z generatora (`domain/splits.py`)."""
+
     map_paths = sorted(MD2_BENCHMARK_DIR.glob("map??.txt"))
-    if not names:
-        return map_paths
-    wanted = set(names)
-    return [path for path in map_paths if path.stem in wanted]
+    if names:
+        map_paths = [path for path in map_paths if path.stem in set(names)]
+    extra = [name for name in names or () if generated_seed(name) is not None]
+    return map_paths + [Path(name) for name in (*extra, *test_generated_maps(generated))]
 
 
 def task_key(task: Task) -> ResultKey:
@@ -362,7 +369,7 @@ def main() -> None:
         return
 
     validate_args(args, parser)
-    map_paths = select_maps(args.maps)
+    map_paths = select_maps(args.maps, args.test_generated)
     all_tasks: list[Task] = [
         (str(map_path), persona, trial, args.time_limit, args.policy)
         for persona in args.personas

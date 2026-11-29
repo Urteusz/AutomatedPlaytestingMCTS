@@ -1,6 +1,10 @@
 """Ewolucja tree policy GP wedlug protokolu artykulu (sekcja VI-A).
 
 Zwycieskie uruchomienie wybiera sie po glownej metryce persony, nie po fitnessie.
+Z `--val-maps` najlepsza formula kazdej generacji gra tez na mapach walidacyjnych
+(`domain/splits.py`, te same co w PPO): uruchomienie konczy sie, gdy walidacja nie
+poprawia sie przez `--patience` generacji, a jego wynikiem jest formula najlepsza na
+walidacji; wybor runu idzie wtedy po metrykach walidacyjnych.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from minidungeons.domain.gp_fitness import (
 from minidungeons.domain.mcts import FALLBACKS
 from minidungeons.domain.md2_search import STANDARD
 from minidungeons.domain.personas import PERSONA_NAMES
+from minidungeons.domain.splits import training_seed, validation_maps
 from minidungeons.infrastructure.experiment_runner import (
     CsvSchema,
     Row,
@@ -61,10 +66,12 @@ SCHEMA = CsvSchema(
         "playthroughs",
         "seconds",
         "formula",
+        "val_utility",
+        "val_core",
     ),
     key=("persona", "run", "generation"),
     integers=frozenset({"run", "generation", "unique", "size", "playthroughs"}),
-    floats=frozenset({"best_fitness", "mean_fitness", "seconds"}),
+    floats=frozenset({"best_fitness", "mean_fitness", "seconds", "val_utility", "val_core"}),
 )
 
 # (formula, mapa, seed) - jedna partia fitnessu
@@ -75,7 +82,7 @@ def generated_maps(seed: int, generation: int, count: int) -> dict[str, Path]:
     """`count` map `genN` dla generacji; ten sam (seed, generacja) daje te same mapy."""
 
     rng = random.Random(f"{seed}:{generation}")
-    names = [f"gen{rng.randrange(2**31)}" for _ in range(count)]
+    names = [f"gen{training_seed(rng)}" for _ in range(count)]
     return {name: Path(name) for name in names}
 
 
@@ -139,12 +146,17 @@ class PooledFitness:
         self.utilities[key] = float(row["utility"])  # type: ignore[arg-type]
         self.cores[key] = float(row["core"])  # type: ignore[arg-type]
 
-    def _missing(self, formulas: Sequence[str]) -> list[tuple[object, ...]]:
+    def _missing(
+        self,
+        formulas: Sequence[str],
+        maps: dict[str, Path] | None = None,
+        seeds: Sequence[int] | None = None,
+    ) -> list[tuple[object, ...]]:
         tasks: list[tuple[object, ...]] = []
         queued: set[PlaythroughKey] = set()
         for formula in formulas:
-            for map_name, map_path in self.map_paths.items():
-                for seed in self.seeds:
+            for map_name, map_path in (self.map_paths if maps is None else maps).items():
+                for seed in self.seeds if seeds is None else seeds:
                     key = (formula, map_name, seed)
                     if key in self.utilities or key in queued:
                         continue
@@ -152,13 +164,29 @@ class PooledFitness:
                     tasks.append(self._task(formula, map_path, seed))
         return tasks
 
-    def _mean(self, table: dict[PlaythroughKey, float], formula: str) -> float:
+    def _mean(
+        self,
+        table: dict[PlaythroughKey, float],
+        formula: str,
+        maps: dict[str, Path] | None = None,
+        seeds: Sequence[int] | None = None,
+    ) -> float:
         values = [
             table[(formula, map_name, seed)]
-            for map_name in self.map_paths
-            for seed in self.seeds
+            for map_name in (self.map_paths if maps is None else maps)
+            for seed in (self.seeds if seeds is None else seeds)
         ]
         return sum(values) / len(values)
+
+    def _run(self, tasks: list[tuple[object, ...]]) -> None:
+        if not tasks:
+            return
+        # globalna nazwa modulu, bo native/evolve_native.py podmienia ja na wersje C++
+        interrupted = run_in_pool(
+            evaluate_playthrough, tasks, workers=self.workers, on_result=self._store
+        )
+        if interrupted:
+            raise KeyboardInterrupt
 
     def scores(self, population: Sequence[Expr]) -> list[float]:
         """`FitnessFn` dla `evolution.evolve` - wyzej znaczy lepiej."""
@@ -170,14 +198,17 @@ class PooledFitness:
         formulas = [to_infix(tree) for tree in population]
         tasks = self._missing(formulas)
         self.playthroughs = len(tasks)
-        if tasks:
-            # globalna nazwa modulu, bo native/evolve_native.py podmienia ja na wersje C++
-            interrupted = run_in_pool(
-                evaluate_playthrough, tasks, workers=self.workers, on_result=self._store
-            )
-            if interrupted:
-                raise KeyboardInterrupt
+        self._run(tasks)
         return [self._mean(self.utilities, formula) for formula in formulas]
+
+    def validate(
+        self, formula: str, maps: dict[str, Path], seeds: Sequence[int]
+    ) -> tuple[float, float]:
+        """Srednia utility i glowna metryka persony formuly na mapach walidacyjnych."""
+
+        self._run(self._missing([formula], maps, seeds))
+        return (self._mean(self.utilities, formula, maps, seeds),
+                self._mean(self.cores, formula, maps, seeds))
 
     def core_value(self, formula: str) -> float:
         """Glowna metryka persony dla formuly policzonej juz w fitnessie."""
@@ -200,6 +231,7 @@ def _generation_row(
     stats: GenerationStats,
     playthroughs: int,
     seconds: float,
+    validation: tuple[float, float] | None,
 ) -> Row:
     return {
         "persona": persona,
@@ -212,6 +244,8 @@ def _generation_row(
         "playthroughs": playthroughs,
         "seconds": round(seconds, 3),
         "formula": to_infix(stats.best_expression),
+        "val_utility": None if validation is None else round(validation[0], 6),
+        "val_core": None if validation is None else round(validation[1], 6),
     }
 
 
@@ -222,10 +256,12 @@ def _print_generation(
     stats: GenerationStats,
     playthroughs: int,
     elapsed: float,
+    validation: tuple[float, float] | None,
 ) -> None:
     eta = elapsed / stats.generation * (args.generations - stats.generation)
+    val = "" if validation is None else f"  val={validation[0]:+.4f}"
     print(
-        f"[{persona} run {run_index + 1}/{args.runs}] {stats.line()}  "
+        f"[{persona} run {run_index + 1}/{args.runs}] {stats.line()}{val}  "
         f"partii={playthroughs:>3d}  {format_duration(elapsed)}"
         f" eta {format_duration(eta)}",
         flush=True,
@@ -256,6 +292,10 @@ def run_evolution(
         map_seed=args.seed + run_index,
     )
     seed = args.seed + run_index
+    val_maps = {name: Path(name) for name in validation_maps(args.val_maps)}
+    val_seeds = range(args.val_seeds)
+    # (utility, core, formula, generacja) najlepszej formuly na walidacji
+    best: tuple[float, float, str, int] | None = None
     started = time.perf_counter()
     generation_started = started
     last: GenerationStats | None = None
@@ -269,25 +309,36 @@ def run_evolution(
         mutation_rate=args.mutation,
         seed=seed,
     ):
+        formula = to_infix(stats.best_expression)
+        validation = fitness.validate(formula, val_maps, val_seeds) if val_maps else None
         now = time.perf_counter()
         append(_generation_row(
-            persona, run_index, stats, fitness.playthroughs, now - generation_started
+            persona, run_index, stats, fitness.playthroughs, now - generation_started, validation
         ))
-        _print_generation(persona, run_index, args, stats, fitness.playthroughs, now - started)
+        _print_generation(persona, run_index, args, stats, fitness.playthroughs,
+                          now - started, validation)
         generation_started = now
         last = stats
+        if validation is not None and (best is None or validation[0] > best[0] + args.min_delta):
+            best = (*validation, formula, stats.generation)
+        if best is not None and args.patience and stats.generation - best[3] >= args.patience:
+            print(f"[{persona} run {run_index + 1}] walidacja bez poprawy od generacji "
+                  f"{best[3]} - stop", flush=True)
+            break
 
     assert last is not None  # evolve zawsze oddaje co najmniej jedna generacje
-    formula = to_infix(last.best_expression)
-    return {
-        "persona": persona,
-        "run": run_index,
-        "seed": seed,
-        "formula": formula,
-        "fitness": round(last.best_fitness, 6),
-        "core_metric": CORE_METRIC[persona],
-        "core_value": round(fitness.core_value(formula), 6),
-        "generations": args.generations,
+    entry: dict[str, Any] = {"persona": persona, "run": run_index, "seed": seed,
+                             "core_metric": CORE_METRIC[persona]}
+    if best is None:
+        formula = to_infix(last.best_expression)
+        entry |= {"formula": formula, "fitness": round(last.best_fitness, 6),
+                  "core_value": round(fitness.core_value(formula), 6)}
+    else:
+        entry |= {"formula": best[2], "fitness": round(best[0], 6),
+                  "core_value": round(best[1], 6), "selected_on": "validation",
+                  "best_generation": best[3]}
+    return entry | {
+        "generations": last.generation,
         "wall_time_s": round(time.perf_counter() - started, 1),
     }
 
@@ -356,7 +407,8 @@ def policies_document(runs_document: dict[str, Any], runs_path: Path) -> dict[st
             persona: (
                 f"run {entry['run']} z {runs_per_persona[persona]}, "
                 f"seed {entry['seed']}, fitness {entry['fitness']}, "
-                f"{entry['core_metric']}={entry['core_value']} na mapach treningowych"
+                f"{entry['core_metric']}={entry['core_value']} "
+                f"{'na walidacji' if entry.get('selected_on') else 'na mapach treningowych'}"
             )
             for persona, entry in chosen
         },
@@ -392,7 +444,8 @@ def build_parser() -> argparse.ArgumentParser:
     gp = parser.add_argument_group("ewolucja")
     gp.add_argument("--personas", nargs="*", default=list(PERSONA_NAMES))
     gp.add_argument("--runs", type=int, default=3, help="niezalezne uruchomienia GP na persone")
-    gp.add_argument("--generations", type=int, default=100)
+    gp.add_argument("--generations", type=int, default=100,
+                    help="gorny limit; z --patience ewolucja konczy sie po wyplaszczeniu")
     gp.add_argument("--population", type=int, default=100)
     gp.add_argument("--islands", type=int, default=5)
     gp.add_argument("--elitism", type=float, default=0.15)
@@ -418,6 +471,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="ile nowych map z generatora (domain/mapgen.py) dochodzi w kazdej generacji",
     )
     fitness.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+
+    validation = parser.add_argument_group("walidacja i regula stopu (domain/splits.py)")
+    validation.add_argument("--val-maps", type=int, default=30,
+                            help="ile map walidacyjnych genN; 0 wylacza walidacje")
+    validation.add_argument("--val-seeds", type=int, default=2, help="partii na mape walidacyjna")
+    validation.add_argument("--patience", type=int, default=75,
+                            help="stop po tylu generacjach bez poprawy walidacji; 0 = bez stopu")
+    validation.add_argument("--min-delta", type=float, default=0.01,
+                            help="minimalny wzrost utility na walidacji liczony jako poprawa")
 
     conventions = parser.add_argument_group(
         "konwencje pomiaru (domyslnie obowiazujace, md2_search.STANDARD)")
@@ -457,12 +519,15 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         "--iterations": args.iterations,
         "--seeds-per-map": args.seeds_per_map,
         "--workers": args.workers,
+        "--val-seeds": args.val_seeds,
     }
     for label, value in positive.items():
         if value < 1:
             parser.error(f"{label} musi wynosic co najmniej 1")
-    if args.generated < 0:
-        parser.error("--generated nie moze byc ujemne")
+    for label, value in (("--generated", args.generated), ("--val-maps", args.val_maps),
+                         ("--patience", args.patience)):
+        if value < 0:
+            parser.error(f"{label} nie moze byc ujemne")
 
 
 def resolve_maps(names: Sequence[str], parser: argparse.ArgumentParser) -> list[Path]:
@@ -489,6 +554,10 @@ def run_config(args: argparse.Namespace, map_paths: Sequence[Path]) -> dict[str,
         "seeds_per_map": args.seeds_per_map,
         "maps": [path.stem for path in map_paths],
         "generated": args.generated,
+        "val_maps": args.val_maps,
+        "val_seeds": args.val_seeds,
+        "patience": args.patience,
+        "min_delta": args.min_delta,
         "pe_mode": args.pe_mode,
         "utility_pe": args.utility_pe,
         "ic_mode": args.ic_mode,

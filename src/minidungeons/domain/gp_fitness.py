@@ -13,8 +13,9 @@ from .engine import Conventions
 from .md2_search import MiniDungeonSearch
 from .personas import PERSONA_NAMES, utility_from_metrics
 from .selection_policy import EvolvedPolicy
+from .splits import TRAIN_MAPS
 
-TRAINING_MAP_NAMES = ("map01", "map02", "map03", "map04", "map07", "map10")
+TRAINING_MAP_NAMES = TRAIN_MAPS
 
 # sekcja VI-A: z 3 runow wybieramy najlepszy po metryce priorytetu persony
 CORE_METRIC = {

@@ -1,14 +1,16 @@
 """Trening MaskablePPO jednej persony na 6 mapach treningowych.
 
 Co `--eval-every` krokow polityka (argmax, deterministyczna jak gra) gra raz kazda
-z 11 map; wynik idzie do `curve.csv` i TensorBoardu - to krzywa uczenia i
-sample efficiency. Opcje srodowiska ida do `config.json` obok modelu, wiec ocena
-odtwarza dokladnie to srodowisko, na ktorym model sie uczyl. `model.zip` to punkt
-kontrolny z najwyzsza srednia utility na mapach treningowych (jak wybor runu GP po
-mapach treningowych), `model_last.zip` - stan po ostatnim kroku; `--resume` go dotrenowuje.
+mape treningowa i walidacyjna (`domain/splits.py`, te same co w GP); wynik idzie do
+`curve.csv` i TensorBoardu. Mapy testowe nie graja w treningu. Opcje srodowiska ida do
+`config.json` obok modelu, wiec ocena odtwarza dokladnie to srodowisko, na ktorym model
+sie uczyl. `model.zip` to punkt kontrolny z najwyzsza srednia utility na walidacji;
+trening konczy sie, gdy walidacja nie poprawia sie przez `--patience` ocen, a
+`--timesteps` jest tylko gornym limitem. `model_last.zip` - stan po ostatnim kroku;
+`--resume` go dotrenowuje.
 
-    python -m minidungeons.rl.train --persona runner --timesteps 6000000 --shield 2 \
-        --generated 0.75 --out data/results/ppo_gen
+    python -m minidungeons.rl.train --persona runner --shield 2 --generated 0.75 \
+        --seed 0 --out data/results/ppo_gen_s0
 """
 
 from __future__ import annotations
@@ -35,11 +37,11 @@ from torch import nn
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
 from minidungeons.domain.md2_search import STANDARD
 from minidungeons.domain.personas import PERSONA_NAMES
+from minidungeons.domain.splits import validation_maps
 from minidungeons.infrastructure.paths import RESULTS_DIR
 from minidungeons.rl.env import RADIUS, MiniDungeonsEnv
 from minidungeons.rl.worker import serve
 
-ALL_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
 CURVE_FIELDS = (
     "timesteps",
     "seconds",
@@ -174,12 +176,17 @@ def _mean(rows: list[dict], key: str) -> float:
 
 
 class CurveCallback(BaseCallback):
-    def __init__(self, env: MiniDungeonsEnv, every: int, path: Path) -> None:
+    def __init__(self, env: MiniDungeonsEnv, every: int, path: Path, *,
+                 val_maps: tuple[str, ...], patience: int, min_delta: float) -> None:
         super().__init__()
         self.env = env
         self.every = every
         self.path = path
+        self.val_maps = val_maps
+        self.patience = patience
+        self.min_delta = min_delta
         self.next_eval = 0
+        self.stale = 0  # ocen od ostatniej poprawy walidacji
         self.started = time.perf_counter()
         self.best_path = path.parent / "best.json"
         self.best = self._load_best()
@@ -187,22 +194,28 @@ class CurveCallback(BaseCallback):
     def _load_best(self) -> float:
         if not self.best_path.exists():
             return float("-inf")
-        return json.loads(self.best_path.read_text(encoding="utf-8"))["train_utility"]
+        best = json.loads(self.best_path.read_text(encoding="utf-8"))
+        return best.get("val_utility", float("-inf"))  # starsze runy wybieraly po treningu
 
     def _on_step(self) -> bool:
         if self.num_timesteps >= self.next_eval:
             self.next_eval = self.num_timesteps + self.every
             self.evaluate()
+            if self.patience and self.stale >= self.patience:
+                print(f"walidacja bez poprawy przez {self.stale} ocen - stop po "
+                      f"{self.num_timesteps} krokach", flush=True)
+                return False
         return True
 
     def evaluate(self) -> None:
-        rows = [play(self.model, self.env, name) for name in ALL_MAPS]
-        self._append_curve(rows)
-        train = [row for row in rows if row["map"] in self.env.map_names]
-        self._save_checkpoints(_mean(train, "utility"))
-        for label, subset in (("train", train), ("all", rows)):
+        train = [play(self.model, self.env, name) for name in self.env.map_names]
+        val = [play(self.model, self.env, name) for name in self.val_maps]
+        self._append_curve(train + val)
+        self._save_checkpoints(_mean(val or train, "utility"))
+        for label, subset in (("train", train), ("val", val)):
             for key in ("win", "utility", "died"):
-                self.logger.record(f"eval_{label}/{key}", _mean(subset, key))
+                if subset:
+                    self.logger.record(f"eval_{label}/{key}", _mean(subset, key))
 
     def _append_curve(self, rows: list[dict]) -> None:
         elapsed = round(time.perf_counter() - self.started, 1)
@@ -214,13 +227,16 @@ class CurveCallback(BaseCallback):
             for row in rows:
                 writer.writerow({"timesteps": self.num_timesteps, "seconds": elapsed, **row})
 
-    def _save_checkpoints(self, train_utility: float) -> None:
+    def _save_checkpoints(self, val_utility: float) -> None:
         self.model.save(self.path.parent / "model_last")
-        if train_utility >= self.best:
-            self.best = train_utility
+        if val_utility > self.best + self.min_delta:
+            self.best = val_utility
+            self.stale = 0
             self.model.save(self.path.parent / "model")
-            best = {"timesteps": self.num_timesteps, "train_utility": train_utility}
+            best = {"timesteps": self.num_timesteps, "val_utility": val_utility}
             self.best_path.write_text(json.dumps(best), encoding="utf-8")
+        else:
+            self.stale += 1
 
 
 def _max_wait(value: str) -> int | None:
@@ -230,9 +246,16 @@ def _max_wait(value: str) -> int | None:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--persona", choices=PERSONA_NAMES, required=True)
-    parser.add_argument("--timesteps", type=int, default=5_000_000)
+    parser.add_argument("--timesteps", type=int, default=50_000_000,
+                        help="gorny limit; trening konczy regula stopu na walidacji")
     parser.add_argument("--envs", type=int, default=12)
     parser.add_argument("--eval-every", type=int, default=100_000)
+    parser.add_argument("--val-maps", type=int, default=30,
+                        help="ile map walidacyjnych genN (domain/splits.py); 0 = wybor po treningu")
+    parser.add_argument("--patience", type=int, default=20,
+                        help="stop po tylu ocenach bez poprawy walidacji; 0 = bez stopu")
+    parser.add_argument("--min-delta", type=float, default=0.01,
+                        help="minimalny wzrost utility na walidacji liczony jako poprawa")
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--pe-portals", choices=("on", "off"), default=STANDARD["pe_portals"])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -303,6 +326,10 @@ def main() -> None:
     }
     (out / "config.json").write_text(json.dumps(options, indent=2), encoding="utf-8")
     (out / "maps.json").write_text(json.dumps(args.maps), encoding="utf-8")
+    val_maps = validation_maps(args.val_maps)
+    training = {"seed": args.seed, "val_maps": list(val_maps), "patience": args.patience,
+                "min_delta": args.min_delta, "eval_every": args.eval_every}
+    (out / "training.json").write_text(json.dumps(training, indent=2), encoding="utf-8")
 
     maps = tuple(args.maps)
     make_env = partial(MiniDungeonsEnv, args.persona, maps, augment=args.augment, **options)
@@ -312,9 +339,11 @@ def main() -> None:
     previous = _checkpoint_to_resume(out) if args.resume else None
     model = _make_model(args, vec_env, out, previous)
     callback = CurveCallback(MiniDungeonsEnv(args.persona, maps, **options),
-                             args.eval_every, out / "curve.csv")
+                             args.eval_every, out / "curve.csv", val_maps=val_maps,
+                             patience=args.patience, min_delta=args.min_delta)
     model.learn(args.timesteps, callback=callback, reset_num_timesteps=previous is None)
-    callback.evaluate()
+    if not (callback.patience and callback.stale >= callback.patience):
+        callback.evaluate()
     vec_env.close()
 
 
