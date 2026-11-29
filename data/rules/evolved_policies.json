@@ -2,6 +2,10 @@
   "schema_version": 1,
   "source": "Re-ewolucja GP (gp_runs_bfs_fix.json, 10 uruchomien, pe_portals=off); wybor po fitness na 6 mapach treningowych, 20 seedow, budzet 50000 iteracji",
   "pe_mode": "normalized",
+  "utility_pe": "normalized",
+  "ic_mode": "mean3",
+  "fallback": "visits",
+  "pe_portals": "off",
   "policies": {
     "runner": "(((((-0.0144 - (-0.8832 / -0.1442)) / (-0.7957 * -0.3245)) - ((-0.7957 * -0.0144) * ST)) - (((0.385 / HL) * ((PE - 0.6423) + -0.518)) - (-0.0144 - (-0.8832 / -0.1442)))) * (PE / ((IC + HL) - (ST * 0.7657))))",
     "monster_killer": "(((((HL / ST) / (((0.751 / (MS + ST)) / (MS + MS)) / MS)) / (MTK * 0.4403)) / (((0.9328 / 0.3115) / MS) / MS)) / (((MTK * 0.7572) - (MS - 0.4403)) - (0.3306 - (MTK * 0.7572))))",
