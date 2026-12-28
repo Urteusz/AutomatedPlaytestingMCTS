@@ -108,34 +108,39 @@ LABEL_WIDTH = 21
 VALUE_WIDTH = 16
 
 
-def settings_for(tree_policy: str) -> dict[str, str]:
-    """UCB1 gra w obowiazujacych konwencjach, formuly - w zapisanych w swoim pliku."""
+def settings_for(tree_policy: str, policies: str | None = None) -> dict[str, str]:
+    """Konwencje z pliku formul (`policies`; dla UCB1 tylko konwencje), bez pliku:
+    UCB1 w obowiazujacych, formuly w zapisanych w swoim domyslnym pliku."""
 
+    if tree_policy not in TREE_POLICIES:
+        raise ValueError(f"Nieznana tree policy {tree_policy!r}; mam: {TREE_POLICIES}")
+    if policies is not None:
+        return policy_file_settings(policies)
     if tree_policy == "ucb1":
         return dict(STANDARD)
-    if tree_policy in POLICY_FILES:
-        return policy_file_settings(POLICY_FILES[tree_policy])
-    raise ValueError(f"Nieznana tree policy {tree_policy!r}; mam: {TREE_POLICIES}")
+    return policy_file_settings(POLICY_FILES[tree_policy])
 
 
-def search_policy_label(tree_policy: str) -> str:
-    return f"{tree_policy}+{SEARCH_POLICY};{conventions_label(settings_for(tree_policy))}"
+def search_policy_label(tree_policy: str, policies: str | None = None) -> str:
+    settings = settings_for(tree_policy, policies)
+    return f"{tree_policy}+{SEARCH_POLICY};{conventions_label(settings)}"
 
 
-def build_policy(tree_policy: str, persona: str) -> SelectionPolicy:
+def build_policy(tree_policy: str, persona: str, policies: str | None = None) -> SelectionPolicy:
     """Polityki tworzymy w workerze - skompilowana formula nie jest picklowalna."""
 
     if tree_policy == "ucb1":
         return UCB1Policy()
-    return evolved_policy_for(persona, path=POLICY_FILES[tree_policy],
-                              pe_mode=settings_for(tree_policy)["pe_mode"])
+    return evolved_policy_for(persona, path=policies or POLICY_FILES[tree_policy],
+                              pe_mode=settings_for(tree_policy, policies)["pe_mode"])
 
 
 def run_one(
-    map_path: str, persona: str, trial: int, time_limit: float, tree_policy: str = "ucb1"
+    map_path: str, persona: str, trial: int, time_limit: float, tree_policy: str = "ucb1",
+    policies: str | None = None,
 ) -> Row:
-    settings = settings_for(tree_policy)
-    agent = MiniDungeonSearch(map_path, policy=build_policy(tree_policy, persona),
+    settings = settings_for(tree_policy, policies)
+    agent = MiniDungeonSearch(map_path, policy=build_policy(tree_policy, persona, policies),
                               conventions=conventions_of(settings))
     start = time.perf_counter()
     metrics = agent.play_single_tree(persona, time_limit_s=time_limit, seed=trial,
@@ -156,7 +161,7 @@ def run_one(
         "persona": persona,
         "map": map_name,
         "trial": trial,
-        "search_policy": search_policy_label(tree_policy),
+        "search_policy": search_policy_label(tree_policy, policies),
         "win": int(metrics["reached_exit"]),
         "died": int(metrics["died"]),
         "turns": metrics["turns"],
@@ -225,6 +230,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=TREE_POLICIES,
         default="ucb1",
         help="tree policy: UCB1 (baseline) albo ewoluowane formuly eq. 6-9",
+    )
+    parser.add_argument(
+        "--policies", default=None,
+        help="plik formul (data/rules/*.json); jego konwencje obowiazuja tez UCB1",
     )
     parser.add_argument(
         "--out", type=Path, default=None,
@@ -371,7 +380,7 @@ def main() -> None:
     validate_args(args, parser)
     map_paths = select_maps(args.maps, args.test_generated)
     all_tasks: list[Task] = [
-        (str(map_path), persona, trial, args.time_limit, args.policy)
+        (str(map_path), persona, trial, args.time_limit, args.policy, args.policies)
         for persona in args.personas
         for map_path in map_paths
         for trial in range(args.trials)
@@ -380,7 +389,7 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     existing_results = load_existing(args, parser)
     requested_keys = {task_key(task) for task in all_tasks}
-    label = search_policy_label(args.policy)
+    label = search_policy_label(args.policy, args.policies)
     foreign = {str(row["search_policy"]) for row in existing_results.values()} - {label}
     if foreign:
         parser.error(f"{args.out} ma wyniki w innych konwencjach {sorted(foreign)}, "

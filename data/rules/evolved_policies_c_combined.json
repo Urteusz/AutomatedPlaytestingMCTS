@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "source": "Ewolucja GP (gp_runs_c_combined.json); wybor regula fitness na 6 mapach treningowych, 20 seedow, budzet 50000 iteracji",
+  "pe_mode": "normalized",
+  "utility_pe": "normalized",
+  "ic_mode": "combined",
+  "fallback": "visits",
+  "pe_portals": "off",
+  "policies": {
+    "completionist": "((((-0.518 - IC) / ((-0.518 + ((0.0259 + Rbar) * 0.0259)) * 0.0259)) - (((0.0259 / -0.518) / -0.518) + (IC * 0.0259))) * (-0.1558 / -0.518))"
+  },
+  "notes": {
+    "completionist": "run 3, core20=0.4631, fitness20=0.3380"
+  }
+}

@@ -6,11 +6,13 @@ rozbieznosc win rate baseline'u. Kolumna `model_steps` to koszt partii (wywolani
 modelu gry): statystyka opisowa, nie budzet.
 
 Konwencje: UCB1 w `STANDARD`, formuly w konwencjach ze swojego pliku; trial = seed jak
-w `final_experiment.py`. Budzet jest odtwarzalny i niezalezny od sprzetu; port
+w `cli/mcts_experiment.py`. Budzet jest odtwarzalny i niezalezny od sprzetu; port
 zweryfikowany testem roznicowym (`native/difftest.py`).
 
-Pamiec: wezel ~850 B, 3 mln wezlow = ~2,5 GB na partie -> domyslnie 8 workerow.
+Pamiec: wezel ~300 B, 3 mln wezlow UCB1 = ~0,9 GB na partie (formuly GP wiecej).
 `--policies plik.json` gra formulami GP z pliku zamiast UCB1.
+`--maps` (nazwy plikow albo `genN`) i `--test-generated N` wybieraja mapy; zbior testowy z
+`domain/splits.py`: `--maps map05 map06 map08 map09 map11` albo `--maps --test-generated 200`.
 `--report ref.csv` niczego nie liczy, tylko porownuje `--out` z ramieniem 300 s na
 probach kompletnych w obu plikach (niedokonczona proba to glownie szybkie wygrane).
 
@@ -34,21 +36,17 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import mdnative  # noqa: E402
 
+from minidungeons.domain.engine import generated_seed  # noqa: E402
+from minidungeons.domain.gp_fitness import CORE_COLUMN  # noqa: E402
 from minidungeons.domain.md2_search import (  # noqa: E402
     STANDARD,
     conventions_label,
     policy_file_settings,
 )
+from minidungeons.domain.personas import PERSONA_NAMES  # noqa: E402
+from minidungeons.domain.splits import BENCHMARK_MAPS, test_generated_maps  # noqa: E402
+from minidungeons.infrastructure.paths import MD2_BENCHMARK_DIR, RESULTS_DIR  # noqa: E402
 
-MAPS_DIR = ROOT / "data" / "maps" / "md2" / "benchmark"
-MAPS = [f"map{i:02d}" for i in range(1, 12)]
-PERSONAS = ("runner", "monster_killer", "treasure_collector", "completionist")
-CORE = {
-    "runner": "win",
-    "monster_killer": "monster_ratio",
-    "treasure_collector": "treasure_ratio",
-    "completionist": "interactive_ratio",
-}
 FIELDS = [
     "persona",
     "map",
@@ -81,7 +79,8 @@ def label(formula: str | None, iterations: int, settings: dict) -> str:
 
 def task(job: Job) -> dict:
     persona, map_name, trial, iterations, formula, settings = job
-    path = str(MAPS_DIR / f"{map_name}.txt")
+    generated = generated_seed(map_name) is not None
+    path = map_name if generated else str(MD2_BENCHMARK_DIR / f"{map_name}.txt")
     start = time.perf_counter()
     policy = "ucb1" if formula is None else "evolved"
     result = mdnative.evaluate_playthrough(
@@ -117,7 +116,7 @@ def complete_trials(path: Path) -> dict[int, list[dict]]:
     trials: dict[int, list[dict]] = {}
     for row in rows:
         trials.setdefault(int(row["trial"]), []).append(row)
-    games_per_trial = len(PERSONAS) * len(MAPS)
+    games_per_trial = len(PERSONA_NAMES) * len({row["map"] for row in rows})
     return {trial: games for trial, games in trials.items() if len(games) == games_per_trial}
 
 
@@ -126,7 +125,7 @@ def report(budget_csv: Path, reference_csv: Path) -> None:
     reference = complete_trials(reference_csv)
     shared = sorted(set(budget) & set(reference))
     print(f"kompletne proby wspolne: {len(shared)} {shared}")
-    for persona, core in CORE.items():
+    for persona, core in CORE_COLUMN.items():
         line = [f"{persona:19s}"]
         for name, trials in (("300 s", reference), ("budzet", budget)):
             rows = [row for trial in shared for row in trials[trial] if row["persona"] == persona]
@@ -144,10 +143,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trial-start", type=int, default=0,
                         help="pierwsza proba (rownolegle instancje)")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--maps", nargs="*", default=BENCHMARK_MAPS,
+                        help="mapy benchmarku albo genN (domyslnie wszystkie 11)")
+    parser.add_argument("--test-generated", type=int, default=0,
+                        help="dodaje N map testowych generatora (gen50000...)")
     parser.add_argument("--policies", type=Path, default=None,
                         help="plik formul GP; bez niego UCB1")
     parser.add_argument("--out", type=Path,
-                        default=ROOT / "data" / "results" / "ucb1_native_3m.csv")
+                        default=RESULTS_DIR / "ucb1_native_3m.csv")
     parser.add_argument("--report", type=Path, default=None,
                         help="CSV ramienia 300 s do porownania; nic nie liczy")
     return parser
@@ -196,14 +199,14 @@ def main() -> None:
     if args.policies:
         formulas = json.loads(args.policies.read_text(encoding="utf-8"))["policies"]
         settings = policy_file_settings(args.policies)
-    labels = {label(formulas.get(persona), args.iterations, settings) for persona in PERSONAS}
+    labels = {label(formulas.get(persona), args.iterations, settings) for persona in PERSONA_NAMES}
     done = done_games(args.out, labels)
     # proba w petli zewnetrznej: przerwany przebieg zostaje zbalansowany
     jobs = [
         (persona, map_name, trial, args.iterations, formulas.get(persona), settings)
         for trial in range(args.trial_start, args.trials)
-        for persona in PERSONAS
-        for map_name in MAPS
+        for persona in PERSONA_NAMES
+        for map_name in [*args.maps, *test_generated_maps(args.test_generated)]
         if (persona, map_name, trial) not in done
     ]
     print(f"{len(jobs)} partii do policzenia ({len(done)} juz jest), "
