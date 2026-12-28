@@ -12,7 +12,6 @@ celuje w pole wzgledem bohatera (`MOVE_ACTIONS + i*EGO + j`), a nie w numer NPC.
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from collections import deque
@@ -29,6 +28,7 @@ from minidungeons.domain.engine import (
     MiniDungeon,
     generated_seed,
     offset,
+    read_map,
 )
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
 from minidungeons.domain.md2_search import STANDARD
@@ -93,6 +93,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         shield: int = 0,
         compass: bool = False,
         generated: float = 0.0,
+        rules_path: str | Path | None = None,
         render_mode: str | None = None,
     ) -> None:
         """Jedna persona; mapa losowana z `maps` przy kazdym `reset()` (albo `options["map"]`).
@@ -104,6 +105,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
             (MS, TO, IC; runner bez zmian), zeby persona chciala i wyjsc, i zbierac.
         augment: losowa symetria mapy treningowej (8 ukladow), bez siegania do map testowych.
         generated: udzial map z `domain/mapgen.py` (nazwa `genN`, N = ziarno) w losowaniu.
+        rules_path: inny plik regul gry (np. wariant w analizie wrazliwosci).
         max_wait: maska petli bez postepu (patrz `_mask_loops`); None ja wylacza.
         shield: zaslania akcje, po ktorych bohater ginie w kazdej kontynuacji krotszej niz
             `shield` ruchow (plytkie przeszukanie modelem gry jak w MCTS); 0 ja wylacza.
@@ -133,6 +135,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         self.max_wait = max_wait
         self.shield = shield
         self.compass = compass
+        self.rules_path = rules_path
         self.generated = generated
         self.render_mode = render_mode
         self.channels = CHANNELS + (COMPASS if compass else ())
@@ -153,8 +156,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
         self._seen: dict[tuple, int] = {}
         self._mask: np.ndarray | None = None
         self._children: dict[int, MiniDungeon] = {}  # akcja -> stan po niej, liczony przez maske
-        # kroki modelu gry poza sama partia (tarcza i maska petli), narastajaco przez epizody;
-        # waluta budzetu wspolna z `MonteCarloTreeSearch.model_steps`
+        # kroki modelu gry poza sama partia (tarcza i maska petli), narastajaco przez epizody
         self.model_steps = 0
 
     # --- API Gymnasium ---
@@ -365,13 +367,8 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
     # --- mapy i obserwacja ---
 
     def _draw_map_name(self) -> str:
-        if self.generated and self.np_random.random() < self.generated:
-            return f"gen{int(self.np_random.integers(RESERVED, SEED_LIMIT))}"
-        name = self.map_names[int(self.np_random.integers(len(self.map_names)))]
-        if not self.augment:
-            return name
-        symmetry = SYMMETRIES[int(self.np_random.integers(len(SYMMETRIES)))]
-        return f"{name}:{symmetry}" if symmetry else name
+        return draw_map_name(self.np_random, self.map_names, generated=self.generated,
+                             augment=self.augment)
 
     def _level(self, name: str) -> _Level:
         level = self._levels.get(name)
@@ -388,7 +385,7 @@ class MiniDungeonsEnv(gym.Env[np.ndarray, int]):
             del self._levels[generated[0]]
 
     def _build_level(self, name: str) -> _Level:
-        game = _load_level(name)
+        game = _load_level(name, self.rules_path)
         if max(game.height, game.width) > RADIUS + 1:
             raise ValueError(f"{name}: {game.height}x{game.width} wieksza niz {RADIUS + 1} pol")
         distances = game.distances_to_exit(through_portals=self.pe_portals == "on")
@@ -509,28 +506,43 @@ def _distance_field(game: MiniDungeon, sources: list[Cell]) -> np.ndarray:
     return np.where(distance >= 0, np.round((1 - distance / span) * TOP), 0).astype(np.uint8)
 
 
-def _load_level(name: str) -> MiniDungeon:
-    """`mapNN`, `genN` albo `mapNN:sym` (t = transpozycja, potem v/h = odbicia)."""
+def draw_map_name(rng: np.random.Generator, map_names: tuple[str, ...], *, generated: float,
+                  augment: bool) -> str:
+    """Mapa epizodu treningowego; ta sama kolejnosc losowan w obu silnikach srodowiska."""
+
+    if generated and rng.random() < generated:
+        return f"gen{int(rng.integers(RESERVED, SEED_LIMIT))}"
+    name = map_names[int(rng.integers(len(map_names)))]
+    if not augment:
+        return name
+    symmetry = SYMMETRIES[int(rng.integers(len(SYMMETRIES)))]
+    return f"{name}:{symmetry}" if symmetry else name
+
+
+def map_layout(name: str) -> tuple[list[str], list[tuple[Cell, Cell]]]:
+    """Wiersze i pary portali: `mapNN`, `genN` albo `mapNN:sym` (t = transpozycja, v/h = lustra)."""
 
     base, _, symmetry = name.partition(":")
     if generated_seed(base) is not None:
-        return MiniDungeon(base)
-    path = Path(MD2_BENCHMARK_DIR) / f"{base}.txt"
+        return read_map(base)
+    rows, pairs = read_map(Path(MD2_BENCHMARK_DIR) / f"{base}.txt")
     if not symmetry:
-        return MiniDungeon(path)
+        return rows, pairs
     if symmetry not in SYMMETRIES:
         raise ValueError(f"Nieznana symetria {symmetry!r}; mam: {SYMMETRIES[1:]}")
-    lines = path.read_text(encoding="utf-8").splitlines()
-    rows = _transform_rows([line for line in lines if line.strip()], symmetry)
-    height = len(rows)
-    width = len(rows[0])
-    portal_file = Path(MD2_BENCHMARK_DIR) / "portal_pairs.json"
-    portals = json.loads(portal_file.read_text(encoding="utf-8"))["maps"].get(base, [])
-    pairs = [
-        (_transform_cell(a, symmetry, height, width), _transform_cell(b, symmetry, height, width))
-        for a, b in portals
-    ]
-    return _from_rows(f"{base}_{symmetry}", rows, pairs)
+    rows = _transform_rows(rows, symmetry)
+    size = len(rows), len(rows[0])
+    return rows, [(_transform_cell(a, symmetry, *size), _transform_cell(b, symmetry, *size))
+                  for a, b in pairs]
+
+
+def _load_level(name: str, rules_path: str | Path | None = None) -> MiniDungeon:
+    base, _, symmetry = name.partition(":")
+    if generated_seed(base) is not None:
+        return MiniDungeon(base, rules_path=rules_path)
+    if not symmetry:
+        return MiniDungeon(Path(MD2_BENCHMARK_DIR) / f"{base}.txt", rules_path=rules_path)
+    return _from_rows(f"{base}_{symmetry}", *map_layout(name), rules_path)
 
 
 def _transform_rows(rows: list[str], symmetry: str) -> list[str]:
@@ -543,7 +555,7 @@ def _transform_rows(rows: list[str], symmetry: str) -> list[str]:
     return rows
 
 
-def _transform_cell(cell: list[int], symmetry: str, height: int, width: int) -> Cell:
+def _transform_cell(cell: Cell, symmetry: str, height: int, width: int) -> Cell:
     """Pole mapy po `_transform_rows`; `height` i `width` to wymiary juz przeksztalconej mapy."""
 
     row, column = cell
@@ -556,7 +568,9 @@ def _transform_cell(cell: list[int], symmetry: str, height: int, width: int) -> 
     return row, column
 
 
-def _from_rows(name: str, rows: list[str], pairs: list) -> MiniDungeon:
+def _from_rows(
+    name: str, rows: list[str], pairs: list, rules_path: str | Path | None = None,
+) -> MiniDungeon:
     # plik na proces: na Windows zastepowanie pliku czytanego przez inny proces sie nie udaje;
     # silnik czyta go tylko w konstruktorze
     folder = Path(tempfile.gettempdir()) / "minidungeons_flips"
@@ -564,6 +578,6 @@ def _from_rows(name: str, rows: list[str], pairs: list) -> MiniDungeon:
     target = folder / f"{name}_{os.getpid()}.txt"
     target.write_text("\n".join(rows) + "\n", encoding="utf-8")
     try:
-        return MiniDungeon(target, portal_pairs=pairs)
+        return MiniDungeon(target, portal_pairs=pairs, rules_path=rules_path)
     finally:
         target.unlink(missing_ok=True)

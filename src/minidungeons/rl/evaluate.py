@@ -4,7 +4,7 @@ Domyslnie 11 map benchmarku; `--maps` zaweza je (np. do testowych), `--test-gene
 dolacza N map testowych `genN` z `domain/splits.py` - tych samych co w ocenie MCTS.
 
 CSV ma schemat `ucb1_bfs.csv` (plus `decision_ms` i `model_steps` - kroki modelu gry
-zuzyte przez tarcze i maske petli, waluta budzetu wspolna z MCTS), obok idzie `*_paths.jsonl`,
+zuzyte przez tarcze i maske petli, statystyka kosztu jak w MCTS), obok idzie `*_paths.jsonl`,
 wiec wynik wchodzi do Tabeli II i do `frontend/heatmap.py` bez zmian w tamtym kodzie.
 Akcje sa probkowane z polityki (seed = proba), bo argmax dalby 50 identycznych partii.
 `--deterministic` gra argmaxem (gra jest deterministyczna, wiec wszystkie proby na mapie
@@ -28,7 +28,7 @@ import torch
 from sb3_contrib import MaskablePPO
 
 from minidungeons.domain.personas import PERSONA_NAMES
-from minidungeons.domain.splits import test_generated_maps
+from minidungeons.domain.splits import BENCHMARK_MAPS, test_generated_maps
 from minidungeons.infrastructure.paths import RESULTS_DIR
 from minidungeons.infrastructure.traces import trace_path_for, trace_record, write_trace
 from minidungeons.rl.env import MiniDungeonsEnv
@@ -54,7 +54,6 @@ FIELDS = (
     "decision_ms",
 )
 
-BENCHMARK_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
 # wariant, persona, proby, tarcza, argmax, mapy
 Job = tuple[str, str, int, int | None, bool, tuple[str, ...]]
 
@@ -101,7 +100,7 @@ def play_trial(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str, trial: i
     """Jedna partia: kolumny CSV od `win`, akcje i sciezka bohatera."""
 
     torch.manual_seed(trial)
-    lookahead = env.model_steps
+    before = env.model_steps
     observation, info = env.reset(seed=trial, options={"map": map_name})
     actions = []
     path = [env.env.hero_position]
@@ -116,12 +115,18 @@ def play_trial(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str, trial: i
         observation, _, terminated, truncated, info = env.step(int(index))
         path.append(env.env.hero_position)
         done = terminated or truncated
+    row = result_row(info, len(actions), env.model_steps - before, thinking)
+    return row, actions, path
+
+
+def result_row(info: dict, decisions: int, model_steps: int, thinking: float) -> dict:
+    """Kolumny CSV od `win` dla zakonczonej partii."""
+
     metrics = info["metrics"]
     monster = float(metrics["monster_ratio"])
     potion = float(metrics["potion_ratio"])
     treasure = float(metrics["treasure_ratio"])
-    decisions = len(actions)
-    row = {
+    return {
         "win": int(info["win"]),
         "died": int(info["died"]),
         "turns": info["turns"],
@@ -132,11 +137,10 @@ def play_trial(model: MaskablePPO, env: MiniDungeonsEnv, map_name: str, trial: i
         "treasure_ratio": round(treasure, 3),
         "interactive_ratio": round((monster + potion + treasure) / 3, 3),
         "iterations": decisions,
-        "model_steps": env.model_steps - lookahead,
+        "model_steps": model_steps,
         "time_sec": round(thinking, 4),
         "decision_ms": round(1000 * thinking / max(decisions, 1), 4),
     }
-    return row, actions, path
 
 
 def main() -> None:

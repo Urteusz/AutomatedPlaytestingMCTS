@@ -33,6 +33,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecEnv, VecEnvWrapper, VecNormalize
 from torch import nn
+from torch.distributions import Distribution
 
 from minidungeons.domain.gp_fitness import TRAINING_MAP_NAMES
 from minidungeons.domain.md2_search import STANDARD
@@ -249,6 +250,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--timesteps", type=int, default=50_000_000,
                         help="gorny limit; trening konczy regula stopu na walidacji")
     parser.add_argument("--envs", type=int, default=12)
+    parser.add_argument("--engine", choices=("native", "python"), default="native",
+                        help="silnik srodowiska: C++ w jednym procesie albo Python w `--envs`"
+                             " procesach (ta sama gra; kompas ma tylko Python)")
     parser.add_argument("--eval-every", type=int, default=100_000)
     parser.add_argument("--val-maps", type=int, default=30,
                         help="ile map walidacyjnych genN (domain/splits.py); 0 = wybor po treningu")
@@ -310,8 +314,19 @@ def _make_model(args: argparse.Namespace, vec_env: VecEnv, out: Path,
     )
 
 
+def _make_vec_env(args: argparse.Namespace, maps: tuple[str, ...], options: dict) -> VecEnv:
+    if args.engine == "native":
+        from minidungeons.rl.native_vec import NativeVecEnv  # wymaga zbudowanego portu C++
+
+        return NativeVecEnv(args.envs, args.persona, maps, augment=args.augment, **options)
+    make_env = partial(MiniDungeonsEnv, args.persona, maps, augment=args.augment, **options)
+    return InfoMasks(LightSubprocVecEnv([make_env] * args.envs))
+
+
 def main() -> None:
     args = _parse_args()
+    Distribution.set_default_validate_args(False)  # same kontrole argumentow, ~10% czasu
+    torch.set_num_threads(1)  # siec liczy GPU, a watki CPU przeszkadzaja rownoleglym treningom
     out = args.out / args.persona
     out.mkdir(parents=True, exist_ok=True)
     options = {
@@ -332,8 +347,7 @@ def main() -> None:
     (out / "training.json").write_text(json.dumps(training, indent=2), encoding="utf-8")
 
     maps = tuple(args.maps)
-    make_env = partial(MiniDungeonsEnv, args.persona, maps, augment=args.augment, **options)
-    vec_env = InfoMasks(LightSubprocVecEnv([make_env] * args.envs))
+    vec_env = _make_vec_env(args, maps, options)
     if args.norm_reward:
         vec_env = VecNormalize(vec_env, norm_obs=False, norm_reward=True, gamma=GAMMA)
     previous = _checkpoint_to_resume(out) if args.resume else None
