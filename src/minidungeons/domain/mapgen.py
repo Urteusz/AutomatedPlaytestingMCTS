@@ -7,8 +7,8 @@ Pokoje z rekurencyjnego podzialu (sciany z przejsciami, jak w map01), potem
 pojedyncze sciany dosypywane do docelowej gestosci tylko wtedy, gdy teren zostaje
 spojny. Wymiary, odsetek otwartych pol i liczby obiektow z zakresow 6 map
 treningowych (1, 2, 3, 4, 7, 10) - nic z map testowych; wyjscie co najmniej w polowie
-najdluzszego dystansu od wejscia. Do 24.11.2026 wymiary i gestosc szly z 11 map
-(20% map 12-16x11 jak map05, otwarte pola do 0,62) - tak uczony jest `ppo_gen`.
+najdluzszego dystansu od wejscia; zaden potwor na 8 polach wokol wejscia (jak na wszystkich
+11 mapach artykulu).
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ Cell = tuple[int, int]
 Grid = list[list[str]]
 HEIGHT, WIDTH = 20, 10
 OPEN_RATIO = (0.35, 0.58)
+MONSTERS = set("Mgwbo")
 # symbol: (min, max) liczby na mapie
 COUNTS = {
     "g": (1, 7),
@@ -52,9 +53,18 @@ def generate(seed: int) -> tuple[list[str], list[tuple[Cell, Cell]]]:
         pairs = [(free.pop(), free.pop())]
         for row, column in pairs[0]:
             grid[row][column] = "P"
-    for symbol, (row, column) in zip(symbols, free, strict=False):
+    monsters = [symbol for symbol in symbols if symbol in MONSTERS]
+    items = [symbol for symbol in symbols if symbol not in MONSTERS]
+    monster_cells = [cell for cell in free if _ring(cell, entrance) > 1][: len(monsters)]
+    item_cells = [cell for cell in free if cell not in monster_cells]
+    placed = [*zip(monsters, monster_cells, strict=False), *zip(items, item_cells, strict=False)]
+    for symbol, (row, column) in placed:
         grid[row][column] = symbol
     return ["".join(line) for line in grid], pairs
+
+
+def _ring(a: Cell, b: Cell) -> int:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
 
 
 def _walled_room(height: int, width: int) -> Grid:

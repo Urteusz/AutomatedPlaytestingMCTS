@@ -26,6 +26,15 @@ class ReadMapTests(unittest.TestCase):
         self.assertIsNone(generated_seed(path))
         self.assertIsNone(generated_seed("map01"))
 
+    def test_no_monster_next_to_the_entrance(self) -> None:
+        for seed in range(300):
+            rows = generate(seed)[0]
+            r, c = next(
+                (r, c) for r, line in enumerate(rows) for c, ch in enumerate(line) if ch == "E"
+            )
+            near = {rows[r + dr][c + dc] for dr in (-1, 0, 1) for dc in (-1, 0, 1)}
+            self.assertFalse(near & set("Mgwbo"), seed)
+
     def test_engine_plays_a_generated_map_with_its_portals(self) -> None:
         seed = next(seed for seed in range(50) if generate(seed)[1])
         rows, pairs = generate(seed)
