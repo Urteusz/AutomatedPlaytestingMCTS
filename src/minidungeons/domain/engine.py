@@ -45,6 +45,9 @@ DIRECTION_DELTA = {"N": (-1, 0), "E": (0, 1), "S": (1, 0), "W": (0, -1)}
 
 LOS_GEOMETRIES = frozenset({"axis4", "axis8", "raycast"})
 LOS_DISTANCE_METRICS = frozenset({"chebyshev", "manhattan"})
+MONSTER_PATHFINDING = frozenset({"bfs", "astar"})
+# ile kafli bocznych musi byc wolnych, by wzrok przeszedl przez naroznik
+LOS_CORNERS = {"transparent": 0, "two_walls": 1, "strict": 2}
 
 UTILITY_PE_MODES = ("binary", "normalized", "manhattan")
 IC_MODES = ("combined", "mean3")
@@ -224,6 +227,17 @@ class MiniDungeon:
         self.wizard_moves_without_los = bool(
             self.rules.value("monsters", "wizard", "moves_without_los")
         )
+        self.minitaur_stunned_by_trap = bool(
+            self.rules.value("monsters", "minitaur", "stunned_by_trap")
+        )
+        self.npcs_act_after_exit = bool(self.rules.value("turn", "npcs_act_after_exit"))
+        # A* artykul podaje tylko dla minitaura; reszta potworow to decyzja rekonstrukcji
+        self.monster_pathfinding = str(self.rules.value("pathfinding", "monsters"))
+        if self.monster_pathfinding not in MONSTER_PATHFINDING:
+            raise ValueError(
+                f"Unknown pathfinding.monsters: {self.monster_pathfinding!r};"
+                f" expected one of {sorted(MONSTER_PATHFINDING)}"
+            )
         rows, map_pairs = read_map(map_path, portal_pairs_path)
         self._load_map(rows)
         self.portal_links = self._load_portal_links(
@@ -309,14 +323,17 @@ class MiniDungeon:
 
         self.los_geometry = str(self.rules.value("line_of_sight", "geometry"))
         self.los_distance_metric = str(self.rules.value("line_of_sight", "distance_metric"))
+        corners = str(self.rules.value("line_of_sight", "corners"))
         for value, allowed, name in (
             (self.los_geometry, LOS_GEOMETRIES, "geometry"),
             (self.los_distance_metric, LOS_DISTANCE_METRICS, "distance_metric"),
+            (corners, LOS_CORNERS, "corners"),
         ):
             if value not in allowed:
                 raise ValueError(
                     f"Unknown line_of_sight.{name}: {value!r}; expected one of {sorted(allowed)}"
                 )
+        self.los_corner_open_sides = LOS_CORNERS[corners]
 
     # --- stan ---
 
@@ -521,6 +538,8 @@ class MiniDungeon:
         hero_event = events[0]["type"] if events else action.kind
         if not self.done:
             events.extend(self._run_npc_turn())
+        elif self.outcome == "exit" and self.npcs_act_after_exit:
+            events.extend(self._npc_turn_after_exit())
         self.last_events = events
         return self.state(), {"event": hero_event, "action": str(action), "events": events}
 
@@ -719,6 +738,16 @@ class MiniDungeon:
 
     # --- tura potworow ---
 
+    def _npc_turn_after_exit(self) -> list[Event]:
+        # wariant `turn.npcs_act_after_exit`: przeciwnicy koncza runde, smierc odbiera wygrana
+        self.done, self.outcome = False, None
+        events = self._run_npc_turn()
+        if self.outcome == "death":
+            self.metrics.reached_exit = False
+        else:
+            self.done, self.outcome = True, "exit"
+        return events
+
     def _run_npc_turn(self) -> list[Event]:
         events: list[Event] = []
         for npc_id in [npc.npc_id for npc in self._npcs_in_turn_order()]:
@@ -754,7 +783,7 @@ class MiniDungeon:
     def _act_goblin(self, npc: NPC) -> list[Event]:
         if not self.has_line_of_sight(npc.position, self.hero_position):
             return [_stay(npc, "no_los")]
-        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, self.hero_position))
+        return self._move_npc_or_stay(npc, self._next_step_toward(npc, self.hero_position))
 
     def _act_wizard(self, npc: NPC) -> list[Event]:
         # Sekcja IV artykulu MCTS: czar w LOS do 5 kafli, dalej w LOS podejscie,
@@ -770,7 +799,7 @@ class MiniDungeon:
                 return events
         elif not self.wizard_moves_without_los:
             return [_stay(npc, "no_los")]
-        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, self.hero_position))
+        return self._move_npc_or_stay(npc, self._next_step_toward(npc, self.hero_position))
 
     def _act_target_seeker(self, npc: NPC, *, preferred_object: str) -> list[Event]:
         """Blob i ogr ida do najblizszego widocznego celu: bohatera albo ulubionego obiektu.
@@ -790,7 +819,7 @@ class MiniDungeon:
         if not candidates:
             return [_stay(npc, "no_target")]
         target = min(candidates)[-1]
-        return self._move_npc_or_stay(npc, self._next_step_bfs(npc, target))
+        return self._move_npc_or_stay(npc, self._next_step_toward(npc, target))
 
     def _act_minitaur(self, npc: NPC) -> list[Event]:
         if npc.position == self.hero_position:
@@ -873,6 +902,8 @@ class MiniDungeon:
             npc.fancy = True
             return [{"type": "treasure_consumed_by_ogre", "actor_id": npc_id}]
         if kind == "trap":
+            if npc.kind == "minitaur" and not self.minitaur_stunned_by_trap:
+                return []
             damage = int(self.rules.value("objects", "trap", "damage"))
             return [
                 {"type": "trap", "actor_id": npc_id, "actor_kind": npc.kind},
@@ -956,7 +987,7 @@ class MiniDungeon:
 
             if next_crossing == "corner":
                 sides = ((row + step_row, column), (row, column + step_column))
-                if not any(self.is_passable(cell) for cell in sides):
+                if sum(map(self.is_passable, sides)) < self.los_corner_open_sides:
                     return False
             if next_crossing in ("row", "corner"):
                 row += step_row
@@ -970,10 +1001,9 @@ class MiniDungeon:
 
     # --- szukanie drogi ---
 
-    def _next_step_bfs(self, npc: NPC, goal: Coord) -> Coord | None:
+    def _next_step_toward(self, npc: NPC, goal: Coord) -> Coord | None:
         # Gobliny i czarodzieje omijaja tylko siebie nawzajem; w bloba, ogra
         # i minitaura moga wejsc (kolizja). Blob i ogr nie omijaja nikogo.
-        start = npc.position
         blocked: set[Coord] = set()
         if npc.kind in {"goblin", "wizard"}:
             blocked = {
@@ -985,7 +1015,11 @@ class MiniDungeon:
             }
         if self.hero_position != goal:
             blocked.add(self.hero_position)
+        if self.monster_pathfinding == "astar":
+            return self._next_step_astar(npc.position, goal, blocked)
+        return self._next_step_bfs(npc.position, goal, blocked)
 
+    def _next_step_bfs(self, start: Coord, goal: Coord, blocked: set[Coord]) -> Coord | None:
         parents: dict[Coord, Coord | None] = {start: None}
         queue = deque([start])
         while queue:
@@ -1001,7 +1035,9 @@ class MiniDungeon:
             return None
         return _first_step(parents, start, goal)
 
-    def _next_step_astar(self, start: Coord, goal: Coord) -> Coord | None:
+    def _next_step_astar(
+        self, start: Coord, goal: Coord, blocked: set[Coord] = frozenset(),
+    ) -> Coord | None:
         # licznik wstawien rozstrzyga remisy w kopcu - kolejnosc jest czescia regul
         inserted = 0
         frontier: list[tuple[int, int, Coord]] = [(manhattan(start, goal), inserted, start)]
@@ -1012,7 +1048,7 @@ class MiniDungeon:
             if current == goal:
                 break
             for neighbor in self._neighbors(current):
-                if not self.is_passable(neighbor):
+                if neighbor in blocked or not self.is_passable(neighbor):
                     continue
                 cost = costs[current] + 1
                 if neighbor in costs and cost >= costs[neighbor]:

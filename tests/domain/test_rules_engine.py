@@ -22,21 +22,25 @@ class RulesEngineTests(unittest.TestCase):
         self.addCleanup(self.temp_directory.cleanup)
         self.fixture_index = 0
 
-    def make_env(self, *rows, portal_pairs=None, line_of_sight=None, wizard=None):
+    def make_env(self, *rows, portal_pairs=None, line_of_sight=None, wizard=None, rules=None):
         self.fixture_index += 1
         path = Path(self.temp_directory.name) / f"fixture{self.fixture_index}.txt"
         path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        overrides = line_of_sight or wizard
-        return MiniDungeon(
-            path,
-            rules_path=self.make_rules(line_of_sight, wizard) if overrides else None,
-            portal_pairs=portal_pairs,
-        )
+        if line_of_sight or wizard:
+            rules = self.make_rules(line_of_sight, wizard)
+        return MiniDungeon(path, rules_path=rules, portal_pairs=portal_pairs)
 
-    def make_rules(self, line_of_sight=None, wizard=None):
-        """Reguly domyslne z podmieniona sekcja LOS lub parametrami wizarda."""
+    def make_rules(self, line_of_sight=None, wizard=None, pathfinding=None, minitaur=None,
+                   turn=None):
+        """Reguly domyslne z podmienionymi wartosciami wybranych sekcji."""
 
         data = json.loads(DEFAULT_RULES_PATH.read_text(encoding="utf-8"))
+        if minitaur:
+            data["monsters"]["minitaur"] = {**data["monsters"]["minitaur"], **minitaur}
+        if turn:
+            data["turn"] = {**data["turn"], **turn}
+        if pathfinding:
+            data["pathfinding"] = {**data["pathfinding"], **pathfinding}
         if line_of_sight:
             data["line_of_sight"] = {**data["line_of_sight"], **line_of_sight}
         if wizard:
@@ -153,6 +157,31 @@ class RulesEngineTests(unittest.TestCase):
         chasing.step(Action.move("E"))
         self.assertEqual((2, 6), next(iter(chasing.npcs.values())).position)
 
+    def test_monster_pathfinding_astar_gives_paths_as_short_as_bfs(self):
+        def path_length(env, start, goal, search):
+            length = 0
+            while start != goal:
+                start = search(start, goal, set())
+                length += 1
+            return length
+
+        env = MiniDungeon(MAP_DIR / "map06.txt",
+                          rules_path=self.make_rules(pathfinding={"monsters": "astar"}))
+        self.assertEqual("astar", env.monster_pathfinding)
+        cells = [(r, c) for r in range(env.height) for c in range(env.width)
+                 if env.is_passable((r, c))]
+        for start in cells[::7]:
+            for goal in cells[::11]:
+                if env._next_step_bfs(start, goal, set()) is None:
+                    continue
+                self.assertEqual(path_length(env, start, goal, env._next_step_bfs),
+                                 path_length(env, start, goal, env._next_step_astar))
+
+    def test_unknown_monster_pathfinding_is_rejected(self):
+        with self.assertRaises(ValueError):
+            MiniDungeon(MAP_DIR / "map01.txt",
+                        rules_path=self.make_rules(pathfinding={"monsters": "dijkstra"}))
+
     def test_goblin_walks_into_blob_and_both_die_in_collision(self):
         env = self.make_env("#########", "#gb..E.X#", "#########")
         env.step(Action.move("E"))
@@ -246,6 +275,31 @@ class RulesEngineTests(unittest.TestCase):
         minitaur = next(iter(env.npcs.values()))
         self.assertEqual((1, 2), minitaur.position)
         self.assertEqual(3, minitaur.stunned_actions)
+
+    def test_trap_variant_leaves_minitaur_active(self):
+        rules = self.make_rules(minitaur={"stunned_by_trap": False})
+        env = self.make_env("########", "#M^..E.#", "#.....X#", "########", rules=rules)
+        env.step(Action.move("W"))
+        minitaur = next(iter(env.npcs.values()))
+        self.assertEqual((1, 2), minitaur.position)
+        self.assertEqual(0, minitaur.stunned_actions)
+        self.assertEqual("trap", env.objects[(1, 2)])
+
+    def test_exit_ends_game_before_npcs_unless_rules_say_otherwise(self):
+        rows = ("#####", "#EXg#", "#####")
+        env = self.make_env(*rows)
+        env.step(Action.move("E"))
+        self.assertEqual(("exit", 10), (env.outcome, env.hero_hp))
+        after_exit = self.make_rules(turn={"npcs_act_after_exit": True})
+        env = self.make_env(*rows, rules=after_exit)
+        env.step(Action.move("E"))
+        self.assertEqual(("exit", 9, True), (env.outcome, env.hero_hp, env.done))
+        self.assertTrue(env.metrics.reached_exit)
+        env = self.make_env(*rows, rules=after_exit)
+        env.hero_hp = 1
+        env.step(Action.move("E"))
+        self.assertEqual(("death", True), (env.outcome, env.done))
+        self.assertFalse(env.metrics.reached_exit)
 
     def test_persona_utilities_match_paper_formulas(self):
         metrics = {
@@ -406,6 +460,18 @@ class RulesEngineTests(unittest.TestCase):
                     line_of_sight={"geometry": "axis8"},
                 )
                 self.assertEqual(visible, env.has_line_of_sight((1, 1), (3, 3)))
+
+    def test_corner_variants_open_or_close_the_brushing_ray(self):
+        cases = (("#g.E#", "#...#"), ("#g#E#", "#...#"), ("#g#E#", "##..#"))
+        for corners, expected in (("transparent", (True, True, True)),
+                                  ("strict", (True, False, False))):
+            for rows, visible in zip(cases, expected, strict=True):
+                with self.subTest(corners=corners, rows=rows):
+                    env = self.make_env(
+                        "#####", rows[0], rows[1], "#..X#", "#####",
+                        line_of_sight={"geometry": "axis8", "corners": corners},
+                    )
+                    self.assertEqual(visible, env.has_line_of_sight((1, 1), (3, 3)))
 
     def test_corner_crossing_is_detected_outside_45_degrees(self):
         """Promien (3, 1) tez trafia dokladnie w naroze, miedzy (3, 1) a (2, 2) po (2, 1)."""
