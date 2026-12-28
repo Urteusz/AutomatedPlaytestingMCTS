@@ -81,30 +81,19 @@ czy agent uczący się przez wzmocnienie odtworzy te same style.
 
 **Time-bounded.** Kamienie milowe w sekcji 9.
 
-## 5. Stan projektu
+## 5. Stan projektu (27.12.2026)
 
 | Zakres | Stan |
 | --- | --- |
-| Benchmark 11 map, zamrożony i zwalidowany | gotowe (`md2-reconstructed-v1`, 2026-07-19) |
-| Deterministyczny, klonowalny silnik MD2 | gotowe (`domain/engine.py`) |
-| Reguły i decyzje rekonstrukcyjne spisane | gotowe (`docs/rules/`) |
-| Cztery persony i funkcje użyteczności | gotowe (`domain/personas.py`) |
-| Agent losowy jako punkt odniesienia | gotowe (`cli/random_agent.py`) |
-| MCTS-UCB1, jedno drzewo na mapę | gotowe (`domain/mcts.py`) |
-| Eksperyment wznawialny + raport Tabeli II | gotowe (`cli/mcts_experiment.py`) |
-| Baseline UCB1 na pełnym zakresie | gotowe (`data/results/ucb1_bfs.csv`) |
-| MCTS z ewoluowaną polityką drzewa (GP) | gotowe: ewolucja i ocena (`cli/evolve.py`, `data/results/ours_bfs_fix.csv`, `gp_generations_bfs_fix.csv`, `gp_runs_bfs_fix.json`) |
-| PPO jako rozszerzenie porównawcze | gotowe (`rl/`, `data/results/ppo_gen/`, `rl_eval/ppo_gen_*`) |
-| Analiza cech poziomów, tabele i wykresy | do zrobienia |
-| Testy statystyczne | do zrobienia |
+| Benchmark 11 map, silnik, reguły i decyzje rekonstrukcyjne | gotowe |
+| Persony, MCTS-UCB1, MCTS z GP, PPO | gotowe |
+| Część A: replikacja na 11 mapach (Tabele II-IV, testy Welcha, korelacje, heatmapy) | gotowe, `data/results/WYNIKI.md` |
+| Część B: GP, UCB1 i PPO na mapach niewidzianych | przeliczana po zmianie generatora z 20.12 (`run.py czesc-b --status`) |
+| Tekst pracy | rozdział o grze gotowy, plan reszty: `docs/inzynierka/PLAN_PISANIA.md` |
 
 Struktura katalogów i sposób uruchamiania: `README.md`.
 Zasady gry i metryki: `docs/rules/game-rules.md`.
 Persony i ich wzory: `docs/rules/game-rules.md`, sekcja 16.
-
-Technologie jeszcze niewprowadzone (projekt nie ma dziś żadnych zewnętrznych
-zależności): numpy, pandas, scipy, matplotlib lub seaborn, Gymnasium,
-Stable-Baselines3, opcjonalnie tqdm.
 
 ## 6. Agenci do zaimplementowania
 
@@ -298,7 +287,5 @@ Wykresy:
 
 ## 14. Najbliższy krok
 
-- testy statystyczne MCTS-GP vs MCTS-UCB1 (Welch, 95% CI) i tabele/wykresy
-  z sekcji 10 na obowiązujących wynikach z `data/results/`;
-- wrapper Gymnasium i agent PPO (sekcja 6.3);
-- analiza cech poziomów (eksperyment 5).
+Pisanie rozdziałów według `docs/inzynierka/PLAN_PISANIA.md`.
+

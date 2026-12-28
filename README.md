@@ -17,16 +17,15 @@ jest zamrożony; modułem badawczym jest MCTS.
    Drzewo powstaje na klonach stanu, a liście ocenia funkcja użyteczności persony. Kryterium zejścia dostarcza
    `domain/selection_policy` — UCB1 albo formuła wyewoluowana przez GP.
 5. `cli/mcts_experiment` definiuje pojedynczą próbę, a `experiment_runner`
-   rozdziela je na procesy i zapisuje wznawialny CSV. Obowiązujące wyniki liczy
-   `scripts/final_experiment.py` — ten sam protokół z jawnymi konwencjami pomiaru.
+   rozdziela je na procesy i zapisuje wznawialny CSV (`run.py mcts`).
 6. `rl/` opakowuje ten sam silnik w środowisko Gymnasium dla PPO, a `native/`
-   to port silnika i MCTS do C++ (×58) dla przebiegów budżetowanych iteracjami.
+   to port silnika, MCTS i środowiska PPO do C++ dla przebiegów budżetowanych
+   iteracjami i treningu PPO (pomiar szybkości: `native/README.md`).
 
 ```mermaid
 flowchart LR
     Exp[cli/mcts_experiment] --> MCTS[domain/mcts]
     Exp --> Run[infrastructure/experiment_runner]
-    Rnd[cli/random_agent] --> Env
     MCTS --> Env[domain/engine: MiniDungeon]
     MCTS --> Pers[domain/personas: utility]
     MCTS --> Pol[domain/selection_policy: UCB1 / evolved]
@@ -42,16 +41,18 @@ flowchart LR
     Env --> Maps[(data/maps/md2/benchmark)]
     Run --> Results[(data/results/*.csv)]
     Exp --> Traces[(data/results/*_paths.jsonl)]
-    Play[frontend/game_loop] --> Env
-    Heat[frontend/heatmap] --> Env
+    Play[frontend/app: gra, odtwarzacz, heatmapa] --> Env
+    Heat[frontend/heatmap] --> Play
     Heat --> Traces
     Heat --> Results
-    Fin[scripts/final_experiment] --> MCTS
-    Fin --> Run
-    RL[rl: env, train, evaluate] --> Env
+    RL[rl: env, train, evaluate, lookahead] --> Env
     RL --> Results
-    Nat[native: C++ silnik + MCTS] -. test różnicowy .-> Env
+    Nat[native: C++ silnik + MCTS + środowisko PPO] -. test różnicowy .-> Env
+    RL --> Nat
     Sel[scripts/select_runs, native_budget] --> Nat
+    Pot[scripts/czesc_b: potok części B] --> Evl
+    Pot --> RL
+    Pot --> Sel
 ```
 
 Agent MCTS tworzy `MiniDungeon` bezpośrednio ze ścieżki do pliku mapy — między
@@ -124,260 +125,122 @@ ze stanu zamrożonego w węźle (`"node"`), albo ze średniej po stanach końcow
 symulacji przechodzących przez węzeł (`"rollout"`, ta sama semantyka co `R`).
 Domyślne jest `"rollout"`; uzasadnienie w `data/rules/tree_policies.json`.
 
-## Szybki start
+## Jedno wejście: `run.py`
 
-Silnik, MCTS i GP nie mają zewnętrznych zależności — wystarczy biblioteka
-standardowa. Extras: `gui` (pygame-ce) dla frontendu, `rl` (torch, SB3) dla PPO;
-port C++ wymaga `pybind11` i kompilatora C++17.
-
-### Nowa maszyna
-
-Potrzebny Python >= 3.11 (testowane na 3.13) i git. Wyniki z `data/results/` są
-poza gitem — żeby zobaczyć raport bez liczenia, trzeba je skopiować osobno.
+Wszystko uruchamia się jedną komendą. Bez argumentów wypisuje listę komend,
+`KOMENDA --help` pokazuje opcje.
 
 ```powershell
-git clone https://github.com/Urteusz/AutomatedPlaytestingMCTS.git
-cd AutomatedPlaytestingMCTS
+.\.venv\Scripts\python.exe run.py
+```
+
+| Komenda | Co robi | Co zapisuje |
+| --- | --- | --- |
+| `gra` | okno: gra ręczna (F1), odtwarzacz partii (F2), heatmapa (F3) | - |
+| `testy` | wszystkie testy jednostkowe | - |
+| `mapy` | walidacja zamrożonych map benchmarku | - |
+| `mcts` | UCB1 albo GP w protokole artykułu (300 s na partię) | `data/results/<--out>.csv` + `_paths.jsonl` |
+| `mcts-natywny` | UCB1 albo GP w C++ przy budżecie iteracji | `data/results/<--out>.csv` |
+| `ewolucja` | ewolucja tree policy GP (C++), wznawialna | `gp_runs_*.json`, `gp_generations_*.csv` |
+| `wybor` | wybór formuły spośród runów ewolucji | `data/rules/<--policies-out>.json` |
+| `ppo-trening` | trening MaskablePPO jednej persony | `data/results/<--out>/<persona>/` |
+| `ppo-ocena` | ocena modelu PPO | `data/results/rl_eval/*.csv` |
+| `lookahead` | PPO z lookaheadem modelem gry | `data/results/lookahead/*.csv` |
+| `wrazliwosc` | wpływ założeń rekonstrukcji: wariant reguł kontra bazowe (PPO, UCB1) | `data/results/wrazliwosc.csv`, `wrazliwosc_reguly/` |
+| `analiza-gry` | dowody dla rozdziału o grze: mapy wobec artykułu, MD2 Fig. 1, częstość sytuacji z założeń, generator | `data/results/analiza_gry.md` |
+| `czesc-b` | cały potok części B: ewolucja GP, treningi PPO, oceny, lookahead, raport; wznawialny, `--status`, `--stop` | pliki części B z tabeli niżej, dzienniki w `data/results/czesc_b/` |
+| `raport` | raport ze wszystkich wyników | `data/results/WYNIKI.md`, `wykresy/` |
+| `natywny-build`, `natywny-test` | kompilacja portu C++ i test różnicowy C++ == Python | `native/*.pyd` |
+
+Eksperymenty i ewolucja są wznawialne: ta sama komenda pomija policzone próby,
+`--restart` liczy od zera. Wznowienie w innych konwencjach niż zapisane jest odrzucane.
+
+## Instalacja
+
+Python >= 3.11 (testowane na 3.13). Silnik, MCTS i GP nie mają zależności poza
+biblioteką standardową; `pygame-ce` potrzebne do okna, torch i SB3 do PPO, `pybind11`
+i kompilator C++17 do portu C++ (ewolucja, budżet iteracji, trening PPO; bez niego
+`ppo-trening --engine python`).
+
+```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe run.py natywny-build
+.\.venv\Scripts\python.exe run.py natywny-test
+.\.venv\Scripts\python.exe run.py testy
 ```
 
-Na Linuksie/macOS: `python3 -m venv .venv`, a ścieżka interpretera to
-`.venv/bin/python`. Karta RTX 50xx wymaga torcha z CUDA 12.8 — przed
-`requirements.txt` wykonaj
-`pip install torch --index-url https://download.pytorch.org/whl/cu128`.
+Karta RTX 50xx wymaga torcha z CUDA 12.8 (`pip install torch --index-url
+https://download.pytorch.org/whl/cu128` przed `requirements.txt`). Wyniki z
+`data/results/` są poza gitem.
 
-Sprawdzenie, że wszystko działa:
+## Wyniki: co jest gdzie i skąd pochodzi
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe tools\validate_stage0.py
-```
+Raport `data/results/WYNIKI.md` (`run.py raport`) czyta wyłącznie pliki z tabel niżej.
+Konwencje każdego ramienia są w kolumnie `search_policy` CSV; obowiązujące są w
+`domain/md2_search.STANDARD` (`pe=normalized`, `upe=normalized`, `ic=mean3`,
+`fallback=visits`, `pe_portals=off`) i są domyślne we wszystkich komendach.
 
-Port C++ jest opcjonalny (przyspiesza ewolucję GP i budżet UCB1). Wymaga
-kompilatora: na Windows Visual Studio Build Tools z „Desktop development with
-C++”, na Linuksie `g++`. Moduł `*.pyd`/`.so` nie jest w gicie, więc na nowej
-maszynie trzeba go zbudować i sprawdzić:
+**Część A — replikacja artykułu** (11 map benchmarku, protokół artykułu: GP uczone
+na mapach 1, 2, 3, 4, 7, 10 i oceniane na wszystkich 11, 50 prób, 300 s):
 
-```powershell
-.\.venv\Scripts\python.exe native\setup.py build_ext --inplace
-.\.venv\Scripts\python.exe native\difftest.py
-```
+| Plik | Komenda |
+| --- | --- |
+| `gp_runs_bfs_fix.json`, `gp_generations_bfs_fix.csv` | `ewolucja --runs 10 --generations 100 --val-maps 0 --patience 0 --workers 14 --out data/results/gp_runs_bfs_fix.json --log data/results/gp_generations_bfs_fix.csv` |
+| `data/rules/evolved_policies.json` | `wybor --runs data/results/gp_runs_bfs_fix.json --budget 50000 --policies-out data/rules/evolved_policies.json` |
+| `ucb1_bfs.csv` | `mcts --policy ucb1 --workers 8 --out data/results/ucb1_bfs.csv` |
+| `ours_bfs_fix.csv` | `mcts --policy ours --workers 12 --out data/results/ours_bfs_fix.csv` |
+| `ucb1_native_3m.csv` | `mcts-natywny --iterations 3000000 --trials 50 --out data/results/ucb1_native_3m.csv` |
+| `ours_native_3m.csv` | to samo z `--policies data/rules/evolved_policies.json`; przerwane po 465 partiach, raport go nie czyta |
+| `*_c_combined*` | to samo dla Completionista z IC w definicji artykułu (`--ic-mode combined` w ewolucji, plik formuł `evolved_policies_c_combined.json` w `mcts --policies`) |
 
-Samo `pip install -e .` nie jest potrzebne — komendy używają `-m src.minidungeons...`.
+**Część B — mapy niewidziane** (`domain/splits.py`: trening 1, 2, 3, 4, 7, 10 + generator
+z ziaren >= 100 000, walidacja `gen0..29`, test 5, 6, 8, 9, 11 + `gen50000..50199`;
+trening do wypłaszczenia walidacji, wynik = punkt najlepszy na walidacji).
 
-Losowy agent jako punkt odniesienia:
+Wszystkie pliki tej tabeli liczy jedna komenda, `run.py czesc-b`. Pomija gotowe zadania,
+więc po przerwaniu uruchamia się ją tak samo; `--status` pokazuje postęp, `--stop`
+zatrzymuje, `--dry-run` wypisuje brakujące komendy. Trening w toku leży w
+`data/results/_w_toku/` i trafia na miejsce dopiero po regule stopu.
 
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.cli.random_agent --map data\maps\md2\benchmark\map01.txt --trials 10 --quiet
-```
+| Plik | Komenda |
+| --- | --- |
+| `gp_gen_runs.json`, `gp_gen_policies.json` | `ewolucja --runs 10 --generations 500 --generated 18 --val-maps 30 --patience 75 --out data/results/gp_gen_runs.json --log data/results/gp_gen_generations.csv --promote --policies-out data/results/gp_gen_policies.json` (najpierw bez `--promote`) |
+| `gp_split_*` | jak wyżej z `--generated 0` |
+| `gp_gen_test.csv`, `gp_split_test.csv` | `mcts-natywny --iterations 2000 --policies data/results/gp_gen_policies.json --out ...` dwa razy do tego samego pliku: `--maps --test-generated 200 --trials 1` i `--maps map05 map06 map08 map09 map11 --trials 50` |
+| `ucb1_test.csv`, `ucb1_test_2k.csv` | `mcts-natywny` bez `--policies`, `--iterations 3000000` (tylko mapy gen) i `2000` |
+| `ppo_genval_s{0,1,2}/` | `ppo-trening --persona P --seed S --generated 0.75 --shield 2 --out data/results/ppo_genval_sS` |
+| `ppo_split_s{0,1,2}/` | jak wyżej bez `--generated` |
+| `ppo_pbonus_s{0,1}/` | jak `ppo_genval` z `--bonus persona` (MK, TC, C) |
+| `rl_eval/<wariant>_test_{gen,bench}.csv` | `ppo-ocena --variant ppo_genval_s0 --maps --test-generated 200 --trials 1` (gen) i `--maps map05 map06 map08 map09 map11 --trials 50` (bench) |
+| `lookahead/gen/*.csv` | `lookahead --variants ppo_genval_s0 [ppo_genval_s1 ...] --persona P --test-generated 200 --horizon 40 --out ...`; kontrola bez sieci: `--options-from ppo_genval_s0 --random K` |
+| `lookahead/bench/*.csv` | to samo z `--maps map05 map06 map08 map09 map11` |
+| `lookahead/eval/*.csv` | `ppo-ocena` z `--shield 4/6`, `--deterministic` i modele `ppo_pbonus` |
 
-Eksperyment MCTS-UCB1 według protokołu Tabeli II z artykułu:
+**Wrażliwość na założenia rekonstrukcji** (mapy testowe części B, partie sparowane: ten sam
+agent i ziarno w regułach bazowych i w wariancie zmieniającym jedno założenie z
+`docs/rules/decisions.md`):
 
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.cli.mcts_experiment --trials 50 --time-limit 300 --out data\results\moj_eksperyment.csv
-```
+| Plik | Komenda |
+| --- | --- |
+| `wrazliwosc.csv`, `wrazliwosc_reguly/*.json` | `wrazliwosc` (PPO `ppo_genval_s0` i UCB1 w Pythonie, 100 tys. iteracji); tabela: `wrazliwosc --report`. Warianty narożników, remisu, wyjścia i pułapki (20.12) dla MCTS: `wrazliwosc --agents mcts --test-generated 100` |
+| `analiza_gry.md` | `analiza-gry`: układ 11 map, ściany i liczebności wobec rysunków artykułu MCTS, poziom z MD2 Fig. 1 w każdym wariancie reguł, odtworzenie zapisanych partii (`*_paths.jsonl`) z częstością sytuacji objętych założeniami, generator `genN`; czyta też `wrazliwosc.csv`; rysuje `docs/inzynierka/rysunki/poziomy_generatora.png` |
 
-Domyślnie liczy wszystkie 11 map i 4 persony; plik wyników wskazuje `--out`.
-Eksperyment jest wznawialny: po przerwaniu wystarczy uruchomić identyczną
-komendę, a policzone próby zostaną pominięte. `--restart` nadpisuje plik od zera.
-
-## Raport z policzonych wyników
-
-Wszystkie wyniki pracy w jednym pliku, bez liczenia partii od nowa:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\wyniki.py
-```
-
-Skrypt czyta obowiązujące CSV i pisze `data/results/WYNIKI.md` oraz wykresy
-do `data/results/wykresy/`. Każda sekcja raportu odpowiada na jedno pytanie:
-Tabela II artykuł vs nasze, GP vs UCB1 i PPO vs MCTS (test Welcha na agregacie
-i mapa po mapie, jak Tabele III/IV), odrębność person, mapy treningowe vs
-testowe, budżet 3 mln iteracji, korelacje cech map (Pearson), krzywe GP i PPO,
-heatmapy wszystkich map. Interaktywna heatmapa:
-`python -m src.minidungeons.frontend.heatmap --results data\results\<plik>.csv`.
-
-Sama Tabela II z jednego CSV:
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.cli.mcts_experiment --report-only --out data\results\ucb1_bfs.csv
-```
-
-## Pomiar z konwencjami — obowiązujące wyniki
-
-Wynik zależy od czterech konwencji (PE w tree policy, PE w użyteczności, IC,
-sekwencja awaryjna) i od tego, czy BFS do wyjścia zna portale. Wszystkie pliki
-w `data/results/` policzył `scripts/final_experiment.py`, który zapisuje je
-w kolumnie `search_policy`.
-
-Obowiązujące konwencje (`pe=normalized`, `upe=normalized`, `ic=mean3`,
-`fallback=visits`, `pe_portals=off`) są w jednym miejscu, `domain/md2_search.STANDARD`,
-i są domyślne we wszystkich narzędziach: `cli/evolve` (a przez to
-`native/evolve_native.py`), `final_experiment.py`, `native_budget.py`, `select_runs.py`,
-`cli/mcts_experiment` i `rl/train`. Plik formuł niesie komplet konwencji, w których
-formuły wyewoluowano, i `mcts_experiment --policy ours` gra właśnie w nich. Wznowienie
-ewolucji albo eksperymentu w innych konwencjach niż już zapisane kończy się błędem.
-Baseline i ewoluowane GP w tej samej konwencji (flagi są tu domyślne, podane dla
-czytelności):
-
-```powershell
-.\.venv\Scripts\python.exe scripts\final_experiment.py --tag UCB1_BFS --policy ucb1 --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ucb1_bfs.csv
-.\.venv\Scripts\python.exe scripts\final_experiment.py --tag OURS_BFS_FIX --policy ours --trials 50 --time-limit 300 --pe-mode normalized --utility-pe normalized --ic-mode mean3 --fallback visits --pe-portals off --workers 12 --out data\results\ours_bfs_fix.csv
-```
-
-Formuły GP wybiera `scripts/select_runs.py` (C++, 6 map treningowych × 20
-seedów, reguła `fitness`) i zapisuje je do `data/rules/evolved_policies.json`,
-z którego domyślnie czyta `--policy ours`. `scripts/native_budget.py` gra UCB1
-z budżetem iteracji z artykułu (3 mln).
-
-## Ewolucja tree policy
-
-Formułę zastępującą UCB1 wyłania programowanie genetyczne, protokołem z sekcji
-VI-A artykułu: 4 persony × 3 niezależne uruchomienia × 100 generacji × 100
-osobników na 5 wyspach, fitness uśredniany po sześciu mapach treningowych
-(1, 2, 3, 4, 7, 10).
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.cli.evolve --workers 12
-```
-
-Fitness osobnika to użyteczność persony na koniec partii (`f_R = U_R`), a nie
-osobny wzór. Partia idzie budżetem iteracyjnym, nie czasowym — czas nie jest
-odtwarzalny, więc fitness liczony na nim zmieniałby się z obciążeniem maszyny.
-
-Ewolucja jest wznawialna na poziomie uruchomienia (persona × run): ukończone
-uruchomienia lądują w pliku `gp_runs*.json` w `data/results/` i po restarcie są
-pomijane; przerwane liczy się od pierwszej generacji. Uruchomienia idą wszerz —
-najpierw run 0 dla wszystkich person, potem run 1 — żeby przerwanie w połowie
-zostawiło komplet person, a nie komplet uruchomień dla połowy person.
-
-Dziennik generacji (`gp_generations*.csv`) ma po wierszu na generację:
-`best_fitness`, `mean_fitness`, liczba unikalnych chromosomów, rozmiar i postać
-najlepszej formuły.
-
-Zwycięskie formuły przepisuje się do pliku polityk osobnym wywołaniem:
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.cli.evolve --promote
-```
-
-Wybór spośród trzech uruchomień idzie po głównej metryce persony, nie po
-fitnessie — tak jak w artykule. `--promote` zapisuje formuły razem z konwencjami
-ewolucji, a `--policy ours` gra je tym samym eksperymentem co baseline, w tych
-konwencjach.
-
-Ewolucja na porcie C++ (te same argumenty, ok. 60× szybciej):
-`.venv\Scripts\python.exe native\evolve_native.py --workers 12`.
-
-Mapy z generatora (`domain/mapgen.py`) są dla obu metod zwykłą mapą o nazwie `genN`
-(N = ziarno): `engine.read_map` buduje je dla silnika Pythona, portu C++ i PPO.
-`--generated K` dokłada do map treningowych K nowych map w każdej generacji, tak jak PPO
-z `--generated` dostaje nową mapę w każdym epizodzie; `--maps` przyjmuje też stałe `genN`.
-Proporcja PPO (25% benchmark, 75% generator) to `--generated 18` przy 6 mapach.
-
-### Podział map i trening do wypłaszczenia
-
-`domain/splits.py` dzieli mapy tak samo dla GP i PPO: trening to mapy 1, 2, 3, 4, 7, 10
-i generator (ziarna od 100 000 wzwyż), walidacja to `gen0…gen29`, test to mapy 5, 6, 8,
-9, 11 i `gen50000…`. Obie metody co generację / co `--eval-every` kroków grają na
-walidacji, kończą trening, gdy przez `--patience` pomiarów nie poprawi się ona o
-`--min-delta`, i zwracają punkt najlepszy na walidacji (`--generations` i
-`--timesteps` to tylko górne limity). Ocena końcowa: `--maps map05 map06 map08 map09
-map11 --test-generated N` w `mcts_experiment`, `final_experiment` i `rl.evaluate`.
-
-## Port C++ (`native/`)
-
-Silnik MD2, MCTS (UCB1 i formuły GP), parser formuł i fitness w C++, wołane
-z Pythona przez pybind11 raz na partię. Budowa i weryfikacja przed użyciem:
-
-```powershell
-.\.venv\Scripts\python.exe native\setup.py build_ext --inplace
-.\.venv\Scripts\python.exe native\difftest.py
-.\.venv\Scripts\python.exe native\bench.py
-```
-
-Test różnicowy porównuje z Pythonem generator losowy, stan silnika po każdym
-kroku i całe partie akcja w akcję — także `pe_portals=off` i UCB1. Szczegóły
-w `native/README.md`. Przebiegi budżetowane czasem (300 s) idą w Pythonie:
-szybszy kod dałby tam więcej węzłów, a nie ten sam pomiar szybciej.
-
-## Uczenie ze wzmocnieniem (PPO)
-
-`rl/env.py` to ta sama gra co dla MCTS: nagroda = przyrost użyteczności persony
-w konwencji MCTS (+ opcjonalny bonus za wyjście), obserwacja to wycinek 39×39
-wokół bohatera, nielegalne akcje maskuje MaskablePPO. Opcje: maska pętli
-(`--max-wait`), tarcza przed śmiercią (`--shield`), symetrie map (`--augment`),
-mapy z generatora (`--generated`, `domain/mapgen.py`), kompas do potworów, skarbów
-i mikstur (`--compass`, kanały odległości BFS jak PE do wyjścia). `model.zip` to punkt
-kontrolny z najwyższą użytecznością na mapach walidacyjnych, `--resume` dotrenowuje.
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.rl.train --persona runner --shield 2 --generated 0.75 --seed 0 --out data\results\ppo_gen_s0
-.\.venv\Scripts\python.exe -m src.minidungeons.rl.evaluate --variant ppo_gen --personas runner --deterministic --out data\results\rl_eval\ppo_gen_argmax_runner.csv
-```
-
-Obowiązujący model to `data/results/ppo_gen/` (75% map z generatora + 6 map
-treningowych GP). Ocena: 11 map × 50 prób, akcje próbkowane i argmax
-(`rl_eval/ppo_gen_{sample,argmax}_<persona>.csv`, scalone przez
-`scripts/merge_ppo_eval.py` do `ppo_gen_{sample,argmax}.csv`). Pozostałe warianty
-(6 map, 11 map, bonus 0,25, kompas) są w `archive/`. Ślady partii obejrzy
-`frontend/replay.py`. `domain/mapgen.py` bierze wymiary, gęstość i liczby obiektów tylko
-z 6 map treningowych (do 24.11.2026 wymiary i gęstość szły z 11 map — tak uczony jest
-`ppo_gen`).
-
-## Koszt w krokach modelu
-
-`model_steps` to liczba wywołań `step` na kopii stanu (zaglądanie w przyszłość, bez ruchów
-samej partii). To statystyka opisowa kosztu, a nie budżet porównania metod: równy budżet
-nie mówi nic o jakości, dopóki żadna metoda nie jest wypłaszczona. Porównanie metod
-w krokach (dawna tabela B) leży w `archive/kod_usuniety/tabela_b_kroki/`, jego wyniki
-w `archive/stare-wyniki/porzadki_2026-11-29/budzet_krokow/`.
-
-- **MCTS**: `MonteCarloTreeSearch.model_steps` liczy ekspansje i kroki rolloutów; port C++
-  liczy to samo bit w bit (`native/difftest.py`). Kolumna w `native_budget.py`.
-- **PPO**: `MiniDungeonsEnv.model_steps` liczy podgląd tarczy i maski pętli; kolumna
-  w `rl/evaluate.py`.
-
-Koszt treningu dla porządku: ewolucja GP to ok. 10⁹ kroków na run, trening PPO ok. 7·10⁶.
+`model_steps` (wywołania `step` na kopii stanu: ekspansje i rollouty MCTS, tarcza,
+maska pętli i rollouty PPO) to statystyka kosztu, nie budżet porównania metod.
 
 ## Okno: gra, odtwarzacz, heatmapa
 
-Jedno okno z trzema trybami przełączanymi `F1`/`F2`/`F3` albo zakładkami u góry
-panelu. Mapa jest wspólna dla trybów: `[` i `]` zmieniają ją wszędzie, więc
-z gry na danej mapie przechodzi się od razu do jej heatmapy. Wymaga `pygame-ce`
-(`pip install -e .[gui]`). Teksty interfejsu są w `frontend/teksty.json`;
-font IBM Plex wystarczy położyć w `frontend/fonts/`, inaczej okno bierze
-systemowy Segoe UI i Consolas.
-
-```powershell
-.\.venv\Scripts\python.exe -m src.minidungeons.frontend.game_loop --map data\maps\md2\benchmark\map04.txt
-.\.venv\Scripts\python.exe -m src.minidungeons.frontend.replay --map map08 --persona completionist
-.\.venv\Scripts\python.exe -m src.minidungeons.frontend.heatmap --map map04 --persona completionist --scale sqrt
-```
-
-Każda komenda otwiera to samo okno w innym trybie. Bez `--results` odtwarzacz
-i heatmapa biorą UCB1 (`ucb1_bfs.csv`), GP (`ours_bfs_fix.csv`) i PPO
-(`ppo_gen_sample.csv`) z `data/results/` razem ze śladami `*_paths.jsonl`.
-Brak pliku albo partii pokazuje komunikat z następnym krokiem zamiast błędu.
+`run.py gra` otwiera jedno okno z trzema trybami (`F1`/`F2`/`F3`). Mapa jest wspólna
+dla trybów: `[` i `]` zmieniają ją wszędzie. Odtwarzacz i heatmapa biorą UCB1
+(`ucb1_bfs.csv`), GP (`ours_bfs_fix.csv`) i PPO (`rl_eval/ppo_genval_s0_test_bench.csv`,
+tylko mapy testowe) razem ze śladami `*_paths.jsonl`.
 
 | Tryb | Klawisze |
 | --- | --- |
 | Gra | WASD albo strzałki: ruch; klik w potwora w zasięgu: rzut oszczepem; `Z` cofa ruch; `R` od nowa; `L` legenda |
 | Odtwarzacz | spacja: pauza; ← →: krok; `Home`/`End`; `Tab` agent; `P` persona; `N` próba (`Shift` wstecz); `+`/`-` tempo; klik w oś czasu przewija |
 | Heatmapa | `A` agent; `P` persona; `S` skala; `1`–`9`, `0`, `-`: mapa po numerze; klik w kafel przypina odczyt; `E` zapis PNG do `data/results/wykresy/` |
-
-Konwencje heatmapy:
-
-- średnia jest na partię, nie na krok: kafel odwiedzony dwa razy w jednej
-  partii liczy się podwójnie, więc heatmapa pokazuje też zawracanie;
-- widok zbiorczy (`Śr.`) to średnia średnich po personach, żeby persona
-  z dłuższymi partiami nie przesłoniła pozostałych;
-- skala jest jednobarwna (wielkość koduje jasność, nie odcień); rozkład wizyt
-  ma ciężki ogon, więc do rzadko odwiedzanych rejonów służą `√` i `log`;
-- tabela pod skalą to średnie z CSV dla wszystkich person na tej mapie,
-  wiersz pokazywanej persony jest podświetlony.
 
 ## Użycie z Pythona
 
@@ -386,12 +249,7 @@ from src.minidungeons.domain import MiniDungeon
 from src.minidungeons.domain.md2_search import MiniDungeonSearch
 from src.minidungeons.domain.mcts import MonteCarloTreeSearch
 
-# samo środowisko
 state = MiniDungeon("data/maps/md2/benchmark/map04.txt")
-child = state.clone()
-child.step(child.legal_actions()[0])
-
-# agent MCTS na jednej mapie
 agent = MiniDungeonSearch("data/maps/md2/benchmark/map04.txt")
 metrics = agent.play_single_tree("runner", time_limit_s=30.0, seed=0)
 
@@ -400,60 +258,28 @@ agent = MonteCarloTreeSearch(my_game, utility=lambda persona, state: state.score
 metrics = agent.play_single_tree("gracz", time_limit_s=None, max_iterations=10_000)
 ```
 
-## Dwie nazwy tego samego pakietu
+Z repozytorium importuje się `src.minidungeons`; `minidungeons` (po `pip install -e .`)
+to w Pythonie osobny moduł z osobnym stanem — nie mieszać w jednym procesie.
 
-- `src.minidungeons...` — działa wprost z katalogu repozytorium; tak importują
-  testy i tak wygląda uruchamianie przez `python -m src.minidungeons...`;
-- `minidungeons...` — nazwa pakietu z `pyproject.toml`, dostępna po
-  `pip install -e .`, używana przez skróty `minidungeons-random`,
-  `minidungeons-mcts`, `minidungeons-play` i `minidungeons-heatmap`.
-
-Python traktuje je jak dwa osobne moduły o niezależnym stanie, więc nie należy
-ich mieszać w jednym procesie; w pracy z repozytorium używa się `src.minidungeons`.
-
-## Najważniejsze katalogi
+## Katalogi
 
 ```text
-data/                         niezmienne wejścia eksperymentu
-  maps/md2/benchmark/         11 map, manifest i pary portali
-  maps/md2/source-images/     obrazy źródłowe i siatki kontrolne
-  rules/                      parametry silnika, person i polityk (JSON)
-  results/                    obowiązujące wyniki (poza gitem), po jednym na metodę:
-                                UCB1  ucb1_bfs.csv (+ ucb1_native_3m.csv, budżet 3 mln)
-                                GP    ours_bfs_fix.csv, gp_runs_bfs_fix.json,
-                                      gp_generations_bfs_fix.csv
-                                PPO   ppo_gen/ (modele, krzywe), rl_eval/ppo_gen_*,
-                                      ppo_gen_{sample,argmax}.csv
-                              ślady *_paths.jsonl obok CSV; raport WYNIKI.md
-                              i wykresy/ ze scripts/wyniki.py
-docs/
-  rules/                      zasady gry i decyzje rekonstrukcyjne
-  project/                    plan pracy inżynierskiej
-  reference/articles/         publikacje źródłowe
-  benchmark.md                walidacja i niepewności rekonstrukcji map
+run.py                  jedno wejście do wszystkich komend
+data/maps/md2/          11 map benchmarku, pary portali, obrazy źródłowe
+data/rules/             parametry silnika, person i plików formuł GP (JSON)
+data/results/           wyniki (poza gitem), tabele wyżej; raport WYNIKI.md, wykresy/
 src/minidungeons/
-  domain/                     silnik gry, persony, reguły, MCTS i ewolucja GP
-  infrastructure/             ścieżki, ślady partii, runner eksperymentów
-  cli/                        programy konsolowe: agent losowy, eksperyment, ewolucja
-  rl/                         PPO: środowisko, trening, ocena, generator map
-  frontend/                   pygame, wymaga extras `gui`:
-                                game_loop.py — ręczna rozgrywka
-                                heatmap.py   — heatmapa odwiedzin
-                                replay.py    — odtwarzacz partii ze śladów
-native/                       port C++ silnika i MCTS, test różnicowy, benchmark
-scripts/                      przebiegi, z których pochodzą obowiązujące wyniki
-tests/                        testy według warstw
-tools/                        walidator zamrożonego benchmarku
-archive/                      materiał pomocniczy (poza gitem)
-```
-
-## Testy i walidacja
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe tools\validate_stage0.py
-.\.venv\Scripts\python.exe native\difftest.py
-.\.venv\Scripts\ruff.exe check src tests tools scripts native
+  domain/               silnik, persony, MCTS, GP, generator i podział map
+  infrastructure/       ścieżki, ślady partii, wznawialny CSV, pula procesów
+  cli/                  eksperyment MCTS, ewolucja GP
+  rl/                   PPO: środowisko, trening, ocena, lookahead
+  frontend/             okno pygame
+native/                 port C++ silnika, MCTS i środowiska PPO, test różnicowy
+scripts/                potok części B, budżet iteracji w C++, wybór formuł, analizy, raport
+scripts/raport/         moduły raportu: dane, statystyka, tabele, wykresy, część A i B
+tools/                  walidator map benchmarku
+tests/                  testy według warstw
+docs/                   zasady gry, decyzje rekonstrukcyjne, plan pracy, artykuły
 ```
 
 ## Dokumentacja
