@@ -222,38 +222,6 @@ def stat_text(dataset: Dataset, map_name: str, persona: str) -> list[str]:
     return cells
 
 
-@dataclass
-class View:
-    """Co wlasnie ogladamy."""
-
-    dataset: Dataset
-    map_index: int = 0
-    persona: str = ALL_PERSONAS
-    scale: str = SCALES[0]
-
-    @property
-    def map_name(self) -> str:
-        names = self.dataset.map_names()
-        return names[self.map_index % len(names)]
-
-    def select_map(self, index: int) -> bool:
-        """Wybor mapy po indeksie. Poza zakresem nic nie zmienia."""
-
-        if 0 <= index < len(self.dataset.map_names()):
-            self.map_index = index
-            return True
-        return False
-
-    def cycle_persona(self, step: int) -> None:
-        """Nastepna/poprzednia persona w kolejnosci PERSONA_ROWS, zgodnej z wierszami tabeli."""
-
-        try:
-            index = PERSONA_ROWS.index(self.persona)
-        except ValueError:  # persona z CSV, ktorej nie ma w kolejnosci artykulu
-            index = len(PERSONA_ROWS) - 1
-        self.persona = PERSONA_ROWS[(index + step) % len(PERSONA_ROWS)]
-
-
 def main(argv: list[str] | None = None) -> None:
     """Punkt wejscia minidungeons-heatmap: okno w trybie heatmapy."""
 

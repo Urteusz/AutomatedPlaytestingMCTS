@@ -50,7 +50,7 @@ MODE_KEYS = {pygame.K_F1: "play", pygame.K_F2: "replay", pygame.K_F3: "heat"}
 DEFAULT_RESULTS = (
     ("UCB1", "ucb1_bfs.csv"),
     ("GP", "ours_bfs_fix.csv"),
-    ("PPO", "ppo_gen_sample.csv"),
+    ("PPO", "rl_eval/ppo_genval_s0_test_bench.csv"),  # PPO: tylko mapy testowe 5, 6, 8, 9, 11
 )
 AGENT_NAME_BY_PREFIX = (("ucb1", "UCB1"), ("ours", "GP"), ("ppo", "PPO"))
 DEFAULT_AGENT = "GP"

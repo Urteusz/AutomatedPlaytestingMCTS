@@ -246,27 +246,6 @@ class HoverTests(unittest.TestCase):
 
 @unittest.skipIf(heatmap is None, "wymaga pygame-ce (pip install -e .[gui])")
 class MapSelectionTests(unittest.TestCase):
-    def view(self, count=3):
-        records = [{"persona": "runner", "map": f"map{index + 1:02d}", "trial": 0, "path": [(0, 0)]}
-                   for index in range(count)]
-        return heatmap.View(heatmap.Dataset(Path("a.csv"), records, {}))
-
-    def test_default_view_shows_the_first_map_and_the_average(self):
-        view = self.view()
-        self.assertEqual("map01", view.map_name)
-        self.assertEqual(heatmap.ALL_PERSONAS, view.persona)
-
-    def test_number_key_picks_the_map_at_that_index(self):
-        view = self.view()
-        self.assertTrue(view.select_map(2))
-        self.assertEqual("map03", view.map_name)
-
-    def test_key_beyond_the_available_maps_changes_nothing(self):
-        view = self.view()
-        view.select_map(1)
-        self.assertFalse(view.select_map(7))
-        self.assertEqual("map02", view.map_name)
-
     def test_keys_cover_all_eleven_benchmark_maps(self):
         """1-9, 0 i minus to 11 pozycji - dokladnie tyle, ile map w benchmarku."""
 

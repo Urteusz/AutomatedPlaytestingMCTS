@@ -92,7 +92,7 @@
   "loading_title": "Wczytuję ślady partii",
   "loading_body": "{file}. Plansza pojawi się po wczytaniu.",
   "error_title": "Nie mogę otworzyć wyników",
-  "error_body": "Brak pliku {file}. Wskaż inny plik opcją --results albo policz eksperyment skryptem scripts/final_experiment.py.",
+  "error_body": "Brak pliku {file}. Wskaż inny plik opcją --results albo policz eksperyment: python run.py mcts.",
   "no_games_title": "Brak partii na tej mapie",
   "no_games_body": "{agent}, {persona}: w śladach nie ma partii na {map}. Wybierz inną personę albo mapę.",
   "saved": "Zapisano {file}",
