@@ -17,18 +17,15 @@ dependencies = []
 gui = ["pygame-ce>=2.5,<3"]
 # torch pod RTX 50xx: pip install torch --index-url https://download.pytorch.org/whl/cu128
 rl = ["gymnasium>=1.0,<2", "numpy>=2", "torch>=2.7", "stable-baselines3>=2.4", "sb3-contrib>=2.4", "tensorboard"]
+raport = ["matplotlib>=3.9"]
+# wymaga tez kompilatora C++17; budowanie: python run.py natywny-build
+native = ["pybind11>=2.13", "setuptools>=77"]
 
 [dependency-groups]
 dev = [
     "pytest>=8,<10",
     "ruff>=0.14,<1",
 ]
-
-[project.scripts]
-minidungeons-random = "minidungeons.cli.random_agent:main"
-minidungeons-mcts = "minidungeons.cli.mcts_experiment:main"
-minidungeons-play = "minidungeons.frontend.game_loop:main"
-minidungeons-heatmap = "minidungeons.frontend.heatmap:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
