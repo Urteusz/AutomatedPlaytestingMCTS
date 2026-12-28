@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import random
 
+BENCHMARK_MAPS = tuple(f"map{index:02d}" for index in range(1, 12))
 TRAIN_MAPS = ("map01", "map02", "map03", "map04", "map07", "map10")
-TEST_MAPS = ("map05", "map06", "map08", "map09", "map11")
+TEST_MAPS = tuple(name for name in BENCHMARK_MAPS if name not in TRAIN_MAPS)
 VALIDATION_BASE = 0
 TEST_BASE = 50_000
 RESERVED = 100_000

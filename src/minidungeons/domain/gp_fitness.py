@@ -24,6 +24,8 @@ CORE_METRIC = {
     "treasure_collector": "treasure_ratio",
     "completionist": "interactive_ratio",
 }
+# ta sama metryka pod nazwa kolumny w CSV z wynikami
+CORE_COLUMN = {**CORE_METRIC, "runner": "win"}
 
 
 def core_metric_value(persona: str, metrics: dict[str, int | float | bool]) -> float:

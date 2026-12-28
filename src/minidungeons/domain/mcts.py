@@ -136,8 +136,7 @@ class MonteCarloTreeSearch:
         self.root = Node(env.clone(), None, None, self.spec)
         self.played: list[Hashable] = []
         self.from_tree: bool | None = None
-        # wywolania `step` na modelu gry w trakcie budowy drzewa (ekspansje + rollouty);
-        # wspolna waluta budzetu z PPO, niezalezna od jezyka i sprzetu
+        # koszt: wywolania `step` na modelu gry w trakcie budowy drzewa (ekspansje + rollouty)
         self.model_steps = 0
 
     @property

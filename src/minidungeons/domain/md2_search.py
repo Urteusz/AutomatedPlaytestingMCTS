@@ -54,10 +54,11 @@ class MiniDungeonSearch(MonteCarloTreeSearch):
         map_path: str | Path,
         policy: SelectionPolicy | None = None,
         conventions: Conventions = DEFAULT_CONVENTIONS,
+        rules_path: str | Path | None = None,
     ) -> None:
         policy = policy if policy is not None else UCB1Policy()
         super().__init__(
-            MiniDungeon(map_path, conventions=conventions),
+            MiniDungeon(map_path, conventions=conventions, rules_path=rules_path),
             utility,
             policy,
             terminals=partial(terminal_values, pe_mode=policy.pe_mode),
