@@ -6,6 +6,7 @@
 // Regul ani person nie czytamy tu z JSON-a: podaje je cienki wrapper
 // `mdnative.py`, ktory czyta te same pliki co Python. Dzieki temu port nie ma
 // wlasnej kopii regul, ktora moglaby sie rozjechac z `data/rules/`.
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -15,6 +16,7 @@
 
 #include "engine.hpp"
 #include "mcts.hpp"
+#include "rl_env.hpp"
 
 namespace py = pybind11;
 using namespace md2;
@@ -177,6 +179,80 @@ std::vector<int> random_probe(int seed, int bound, int count) {
     return values;
 }
 
+using ByteArray = py::array_t<std::uint8_t>;
+using BoolArray = py::array_t<bool>;
+
+// Kilka srodowisk PPO krokowanych jednym wywolaniem; koniec epizodu obsluguje Python.
+class RlBatch {
+public:
+    RlBatch(int count, const std::vector<std::pair<int, double>>& weights, double death_penalty,
+            int utility_pe, int ic_mode, int bonus_metric, double win_bonus, int max_steps,
+            int max_wait, int shield) {
+        EnvOptions options;
+        options.persona.weights = weights;
+        options.persona.death_penalty = death_penalty;
+        options.conventions.utility_pe = utility_pe;
+        options.conventions.ic_mode = ic_mode;
+        options.bonus_metric = bonus_metric;
+        options.win_bonus = win_bonus;
+        options.max_steps = max_steps;
+        options.max_wait = max_wait;
+        options.shield = shield;
+        for (int i = 0; i < count; ++i) envs_.emplace_back(options);
+    }
+
+    // zeruje jedno srodowisko i wpisuje jego wiersz do `observations` i `masks`
+    void reset(int index, const std::shared_ptr<Level>& level, ByteArray observations,
+               BoolArray masks) {
+        RlEnv& env = envs_.at(index);
+        env.reset(level);
+        env.write_observation(observations.mutable_data(index));
+        env.write_mask(masks.mutable_data(index));
+    }
+
+    // (obserwacje, maski, nagrody, terminated, truncated); maska po koncu epizodu jest pusta
+    py::tuple step(const std::vector<int>& actions) {
+        py::ssize_t count = static_cast<py::ssize_t>(envs_.size());
+        if (static_cast<py::ssize_t>(actions.size()) != count) {
+            throw std::runtime_error("Liczba akcji rozna od liczby srodowisk");
+        }
+        ByteArray observations({count, py::ssize_t(CHANNEL_COUNT), py::ssize_t(EGO),
+                                py::ssize_t(EGO)});
+        BoolArray masks({count, py::ssize_t(ACTION_COUNT)});
+        py::array_t<double> rewards(count);
+        BoolArray terminated(count), truncated(count);
+        for (py::ssize_t i = 0; i < count; ++i) {
+            RlEnv& env = envs_[static_cast<std::size_t>(i)];
+            *rewards.mutable_data(i) = env.step(actions[static_cast<std::size_t>(i)]);
+            *terminated.mutable_data(i) = env.terminated();
+            *truncated.mutable_data(i) = env.truncated();
+            env.write_observation(observations.mutable_data(i));
+            bool* mask = masks.mutable_data(i);
+            if (env.terminated() || env.truncated()) {
+                std::memset(mask, 0, ACTION_COUNT);
+            } else {
+                env.write_mask(mask);
+            }
+        }
+        return py::make_tuple(observations, masks, rewards, terminated, truncated);
+    }
+
+    py::dict info(int index) const {
+        const RlEnv& env = envs_.at(index);
+        const State& state = env.state();
+        py::dict result;
+        result["utility"] = env.current_utility();
+        result["win"] = state.metrics.reached_exit;
+        result["died"] = state.metrics.died;
+        result["turns"] = state.metrics.turns;
+        result["model_steps"] = env.model_steps();
+        return result;
+    }
+
+private:
+    std::vector<RlEnv> envs_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(md2native, module) {
@@ -196,5 +272,15 @@ PYBIND11_MODULE(md2native, module) {
                py::arg("policy_kind") = 0, py::arg("max_steps") = 0);
     module.def("replay", &replay, py::arg("level"), py::arg("actions"), py::arg("ic_mode") = 0,
                py::arg("utility_pe") = 0);
+    py::class_<RlBatch>(module, "RlBatch")
+        .def(py::init<int, const std::vector<std::pair<int, double>>&, double, int, int, int,
+                      double, int, int, int>(),
+             py::arg("count"), py::arg("weights"), py::arg("death_penalty"),
+             py::arg("utility_pe"), py::arg("ic_mode"), py::arg("bonus_metric"),
+             py::arg("win_bonus"), py::arg("max_steps"), py::arg("max_wait"), py::arg("shield"))
+        .def("reset", &RlBatch::reset, py::arg("index"), py::arg("level"),
+             py::arg("observations").noconvert(), py::arg("masks").noconvert())
+        .def("step", &RlBatch::step, py::arg("actions"))
+        .def("info", &RlBatch::info, py::arg("index"));
     module.def("random_probe", &random_probe, py::arg("seed"), py::arg("bound"), py::arg("count"));
 }

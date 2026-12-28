@@ -24,6 +24,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from minidungeons.domain.engine import read_map  # noqa: E402
+from minidungeons.domain.gp_fitness import CORE_METRIC  # noqa: E402
 
 RULES_PATH = PROJECT_ROOT / "data" / "rules" / "md2_rules.json"
 PERSONAS_PATH = PROJECT_ROOT / "data" / "rules" / "personas.json"
@@ -56,18 +57,15 @@ METRIC_IDS = {
     "interactive_non_monster_ratio": 14,
 }
 
-# ta sama tabela co `gp_fitness.CORE_METRIC`
-CORE_METRIC = {
-    "runner": "reached_exit",
-    "monster_killer": "monster_ratio",
-    "treasure_collector": "treasure_ratio",
-    "completionist": "interactive_ratio",
-}
-
 
 @lru_cache(maxsize=1)
 def _rules_dict() -> dict:
     data = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+    if data["pathfinding"]["monsters"] != "bfs":
+        raise ValueError("port C++ zna tylko pathfinding.monsters = bfs")
+    if (data["line_of_sight"]["corners"], data["turn"]["npcs_act_after_exit"],
+            data["monsters"]["minitaur"]["stunned_by_trap"]) != ("two_walls", False, True):
+        raise ValueError("port C++ zna tylko obowiazujace reguly naroznikow, wyjscia i pulapki")
     monsters = data["monsters"]
     return {
         "hero_start_hp": data["hero"]["start_hp"],
@@ -114,7 +112,10 @@ def persona_spec(persona: str) -> tuple[list[tuple[int, float]], float, int]:
 def level_for(map_path: str, pe_portals: str = "on"):
     """Poziom z pliku albo `genN` - mapy czyta `engine.read_map`, jak silnik Pythona."""
 
-    rows, pairs = read_map(map_path)
+    return make_level(*read_map(map_path), pe_portals)
+
+
+def make_level(rows: list[str], pairs, pe_portals: str = "on"):
     rules = dict(_rules_dict(), pe_portals=pe_portals == "on")
     return md2native.make_level(rows, [[*first, *second] for first, second in pairs], rules)
 

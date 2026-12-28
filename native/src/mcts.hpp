@@ -1,8 +1,7 @@
 // MCTS i fitness - port `domain/mcts.py`, `domain/personas.py` i
 // `domain/gp_fitness.py`.
 //
-// Konwencje (`utility_pe`, `ic_mode`) sa tu tym, czym w Pythonie jest
-// monkey-patch `metric_values` z `gp_fitness._configure_conventions`: wchodza
+// Konwencje (`utility_pe`, `ic_mode`) odpowiadaja `engine.Conventions`: wchodza
 // i do nagrody propagowanej w drzewie, i do terminali, i do fitnessu na koncu
 // partii. Wagi person przychodza z `personas.json` w oryginalnej kolejnosci,
 // bo suma zmiennoprzecinkowa nie jest przemienna.
@@ -12,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "engine.hpp"
@@ -111,18 +111,39 @@ inline void terminal_values(const State& state, const Conventions& conventions, 
     out[T_HL] /= static_cast<double>(state.level->rules.hero_max_hp);
 }
 
+// Akcje wezla leza w `Tree::slots_`: najpierw numery dzieci, za nimi akcje jeszcze
+// nieprzetestowane (rozwiniecie akcji zwalnia miejsce na numer dziecka). Stan gry i sumy
+// zmiennych formuly sa osobno, zeby selekcja i propagacja czytaly jak najmniej pamieci.
 struct Node {
-    State env;
-    int parent = -1;
-    ActionCode action = -1;
-    int visits = 0;
     double total_utility = 0.0;
+    double score = 0.0;  // formula GP dla tego wezla; zmienia sie tylko przy propagacji
+    int visits = 0;
+    int parent = -1;
+    int best_child = -1;  // dziecko o najwyzszym `score` (tylko formula GP)
+    std::uint32_t slots = 0;
+    ActionCode action = -1;
     bool exhausted = false;
     std::uint8_t untried_count = 0;
     std::uint8_t child_count = 0;
-    ActionCode untried[MAX_ACTIONS];
-    int children[MAX_ACTIONS];
-    double terminal_sums[TERMINAL_COUNT];
+};
+
+// Elementy w blokach: bez kopiowania calego drzewa przy powiekszaniu i ze stalymi adresami.
+template <typename Item>
+class Pool {
+public:
+    Item& operator[](int index) { return blocks_[index >> SHIFT][index & MASK]; }
+    const Item& operator[](int index) const { return blocks_[index >> SHIFT][index & MASK]; }
+    std::size_t size() const { return size_; }
+    Item& append() {
+        if ((size_ & MASK) == 0) blocks_.push_back(std::make_unique<Item[]>(MASK + 1));
+        return (*this)[static_cast<int>(size_++)];
+    }
+
+private:
+    static constexpr int SHIFT = 10;
+    static constexpr int MASK = (1 << SHIFT) - 1;
+    std::vector<std::unique_ptr<Item[]>> blocks_;
+    std::size_t size_ = 0;
 };
 
 struct Outcome {
@@ -141,7 +162,15 @@ public:
         : level_(level), program_(program), policy_kind_(policy_kind),
           persona_(persona), conventions_(conventions) {
         env_.reset(level);
-        nodes_.reserve(1024);
+        bool used[TERMINAL_COUNT] = {false};
+        if (policy_kind_ == 0) {
+            for (const Instruction& instruction : program.code) {
+                if (instruction.op == OP_VAR) used[instruction.var] = true;
+            }
+        }
+        for (int t = 0; t < TERMINAL_COUNT; ++t) {
+            if (used[t]) used_terminals_[used_count_++] = t;
+        }
         make_node(env_, -1, -1);
     }
 
@@ -178,78 +207,97 @@ private:
     PersonaSpec persona_;
     Conventions conventions_;
     State env_;
-    std::vector<Node> nodes_;
+    Pool<Node> nodes_;
+    Pool<State> states_;           // stan gry w wezle o tym samym numerze
+    std::vector<double> sums_;     // `used_count_` sum zmiennych formuly na wezel
+    std::vector<int> slots_;
+    std::vector<int> path_;        // wezly od liscia do korzenia w tej iteracji
+    std::vector<double> path_scores_;
+    int used_terminals_[TERMINAL_COUNT] = {0};  // zmienne wystepujace w formule
+    int used_count_ = 0;
     int seed_ = 0;
     long long model_steps_ = 0;
 
     int make_node(const State& state, int parent, ActionCode action) {
-        nodes_.emplace_back();
-        Node& node = nodes_.back();
-        node.env = state;
+        Node& node = nodes_.append();
+        states_.append() = state;
+        sums_.resize(sums_.size() + used_count_, 0.0);
         node.parent = parent;
         node.action = action;
-        node.untried_count = static_cast<std::uint8_t>(node.env.legal_actions(node.untried));
-        node.exhausted = node.untried_count == 0;
-        for (int i = 0; i < TERMINAL_COUNT; ++i) node.terminal_sums[i] = 0.0;
+        ActionCode legal[MAX_ACTIONS];
+        int count = state.legal_actions(legal);
+        node.untried_count = static_cast<std::uint8_t>(count);
+        node.exhausted = count == 0;
+        node.slots = static_cast<std::uint32_t>(slots_.size());
+        slots_.insert(slots_.end(), legal, legal + count);
         return static_cast<int>(nodes_.size()) - 1;
     }
 
+    // nowe oceny wezlow sciezki `path_` do `path_scores_`
+    void score_path() {
+        path_scores_.resize(path_.size());
+        double terminals[TERMINAL_COUNT][EVAL_BATCH];
+        double rbar[EVAL_BATCH];
+        for (std::size_t begin = 0; begin < path_.size(); begin += EVAL_BATCH) {
+            int count = static_cast<int>(
+                std::min<std::size_t>(EVAL_BATCH, path_.size() - begin));
+            for (int k = 0; k < count; ++k) {
+                int index = path_[begin + k];
+                const Node& node = nodes_[index];
+                const double* sums = sums_of(index);
+                for (int i = 0; i < used_count_; ++i) {
+                    terminals[used_terminals_[i]][k] = sums[i] / node.visits;
+                }
+                rbar[k] = node.total_utility / node.visits;
+            }
+            program_.eval(terminals, rbar, count, &path_scores_[begin]);
+        }
+    }
+
+    double* sums_of(int node_index) {
+        return sums_.data() + static_cast<std::size_t>(node_index) * used_count_;
+    }
+
     // pierwszy z maksymalnych wygrywa - jak `max()` w Pythonie
-    int select_child(int node_index) {
-        const Node& parent = nodes_[node_index];
-        int best = -1;
+    template <typename Score>
+    int first_best(const Node& parent, Score score_of) const {
+        int best = -1, first_viable = -1;
         double best_score = -std::numeric_limits<double>::infinity();
-        double terminals[TERMINAL_COUNT];
         for (int i = 0; i < parent.child_count; ++i) {
-            int child_index = parent.children[i];
+            int child_index = slots_[parent.slots + i];
             const Node& child = nodes_[child_index];
             if (child.exhausted) continue;
-            double score;
-            if (policy_kind_ == 1) {
-                double average = child.total_utility / child.visits;
-                score = average + std::sqrt(2.0) * std::sqrt(std::log(static_cast<double>(parent.visits)) /
-                                                             child.visits);
-            } else {
-                if (child.visits) {
-                    for (int t = 0; t < TERMINAL_COUNT; ++t) {
-                        terminals[t] = child.terminal_sums[t] / child.visits;
-                    }
-                } else {
-                    for (int t = 0; t < TERMINAL_COUNT; ++t) terminals[t] = child.terminal_sums[t];
-                }
-                score = program_.eval(terminals, child.total_utility / child.visits);
-            }
+            if (first_viable < 0) first_viable = child_index;
+            double score = score_of(child);
             if (score > best_score) {
                 best_score = score;
                 best = child_index;
             }
         }
-        return best;
+        return best >= 0 ? best : first_viable;
     }
 
-    bool has_viable_child(int node_index) const {
-        const Node& node = nodes_[node_index];
-        for (int i = 0; i < node.child_count; ++i) {
-            if (!nodes_[node.children[i]].exhausted) return true;
-        }
-        return false;
+    int select_child(const Node& parent) const {
+        if (policy_kind_ != 1) return parent.best_child;
+        double log_visits = std::log(static_cast<double>(parent.visits));
+        return first_best(parent, [&](const Node& child) {
+            return child.total_utility / child.visits +
+                   std::sqrt(2.0) * std::sqrt(log_visits / child.visits);
+        });
     }
 
     int expand(int node_index, PyRandom& rng) {
-        std::uint32_t pick = rng.randbelow(nodes_[node_index].untried_count);
-        ActionCode chosen = nodes_[node_index].untried[pick];
         Node& node = nodes_[node_index];
-        for (int i = static_cast<int>(pick); i + 1 < node.untried_count; ++i) {
-            node.untried[i] = node.untried[i + 1];
-        }
-        node.untried_count -= 1;
-        State child_state = node.env;
+        std::uint32_t pick = rng.randbelow(node.untried_count);
+        int* untried = &slots_[node.slots + node.child_count];
+        ActionCode chosen = static_cast<ActionCode>(untried[pick]);
+        for (std::uint32_t i = pick; i > 0; --i) untried[i] = untried[i - 1];
+        State child_state = states_[node_index];
         child_state.step(chosen);
         model_steps_ += 1;
         int child_index = make_node(child_state, node_index, chosen);
-        // uwaga: `node` moze byc uniewaznione przez realokacje w make_node
-        Node& parent = nodes_[node_index];
-        parent.children[parent.child_count++] = child_index;
+        node.untried_count -= 1;
+        slots_[node.slots + node.child_count++] = child_index;
         return child_index;
     }
 
@@ -262,42 +310,61 @@ private:
             sim.step(legal[rng.randbelow(static_cast<std::uint32_t>(count))]);
             model_steps_ += 1;
         }
-        terminal_values(sim, conventions_, terminals);
+        if (used_count_) terminal_values(sim, conventions_, terminals);
         value = utility(sim, persona_, conventions_);
     }
 
-    void refresh_exhausted(int node_index) {
-        Node& node = nodes_[node_index];
+    void refresh_exhausted(Node& node) const {
         if (node.exhausted || node.untried_count || node.child_count == 0) return;
         for (int i = 0; i < node.child_count; ++i) {
-            if (!nodes_[node.children[i]].exhausted) return;
+            if (!nodes_[slots_[node.slots + i]].exhausted) return;
         }
         node.exhausted = true;
     }
 
     void backpropagate(int node_index, double value, const double* terminals) {
-        int current = node_index;
-        while (current >= 0) {
+        path_.clear();
+        for (int current = node_index; current >= 0; current = nodes_[current].parent) {
+            path_.push_back(current);
             Node& node = nodes_[current];
             node.visits += 1;
             node.total_utility += value;
-            for (int t = 0; t < TERMINAL_COUNT; ++t) node.terminal_sums[t] += terminals[t];
-            refresh_exhausted(current);
-            current = nodes_[current].parent;
+            double* sums = sums_of(current);
+            for (int i = 0; i < used_count_; ++i) sums[i] += terminals[used_terminals_[i]];
+        }
+        bool uses_formula = policy_kind_ != 1;
+        if (uses_formula) score_path();
+        double old_score = 0.0;  // ocena dziecka ze sciezki sprzed tej propagacji
+        for (std::size_t step = 0; step < path_.size(); ++step) {
+            Node& node = nodes_[path_[step]];
+            if (step > 0) {
+                int child_index = path_[step - 1];
+                const Node& child = nodes_[child_index];
+                if (child.exhausted) refresh_exhausted(node);
+                // najlepsze dziecko, ktorego ocena nie spadla, zostaje najlepsze
+                bool keeps_lead = node.best_child == child_index && !child.exhausted &&
+                                  child.score >= old_score;
+                if (uses_formula && !keeps_lead) {
+                    node.best_child = first_best(node, [](const Node& c) { return c.score; });
+                }
+            }
+            if (uses_formula) {
+                old_score = node.score;
+                node.score = path_scores_[step];
+            }
         }
     }
 
     int iterate(PyRandom& rng) {
         int node_index = 0;
-        while (nodes_[node_index].untried_count == 0 && has_viable_child(node_index)) {
-            node_index = select_child(node_index);
+        // wezel rozwiniety i niewyczerpany ma dziecko, do ktorego mozna zejsc
+        while (nodes_[node_index].untried_count == 0 && !nodes_[node_index].exhausted) {
+            node_index = select_child(nodes_[node_index]);
         }
-        if (nodes_[node_index].untried_count > 0 && !nodes_[node_index].env.done) {
-            node_index = expand(node_index, rng);
-        }
+        if (nodes_[node_index].untried_count > 0) node_index = expand(node_index, rng);
         double value = 0.0;
         double terminals[TERMINAL_COUNT];
-        rollout(nodes_[node_index].env, rng, value, terminals);
+        rollout(states_[node_index], rng, value, terminals);
         backpropagate(node_index, value, terminals);
         return node_index;
     }
@@ -316,8 +383,8 @@ private:
             if (max_steps > 0 && model_steps_ >= max_steps) break;
             iterations += 1;
             int node_index = iterate(rng);
-            const Node& node = nodes_[node_index];
-            if (node.env.done && node.env.metrics.reached_exit) {
+            const State& reached = states_[node_index];
+            if (reached.done && reached.metrics.reached_exit) {
                 winning = path_to(node_index);
                 has_winning = true;
                 return iterations;
@@ -347,12 +414,12 @@ private:
             int best = -1;
             double best_score = -std::numeric_limits<double>::infinity();
             for (int i = 0; i < node.child_count; ++i) {
-                const Node& child = nodes_[node.children[i]];
+                const Node& child = nodes_[slots_[node.slots + i]];
                 double score = fallback == 1 ? child.total_utility / child.visits
                                              : static_cast<double>(child.visits);
                 if (score > best_score) {
                     best_score = score;
-                    best = node.children[i];
+                    best = slots_[node.slots + i];
                 }
             }
             node_index = best;
@@ -363,14 +430,14 @@ private:
 
     std::vector<ActionCode> best_utility_node_sequence() {
         int best_node = 0;
-        double best_score = utility(nodes_[0].env, persona_, conventions_);
+        double best_score = utility(states_[0], persona_, conventions_);
         int best_depth = 0;
         std::vector<std::pair<int, int>> stack;
         stack.emplace_back(0, 0);
         while (!stack.empty()) {
             auto entry = stack.back();
             stack.pop_back();
-            double score = utility(nodes_[entry.first].env, persona_, conventions_);
+            double score = utility(states_[entry.first], persona_, conventions_);
             if (score > best_score || (score == best_score && entry.second < best_depth)) {
                 best_node = entry.first;
                 best_score = score;
@@ -378,7 +445,7 @@ private:
             }
             const Node& node = nodes_[entry.first];
             for (int i = 0; i < node.child_count; ++i) {
-                stack.emplace_back(node.children[i], entry.second + 1);
+                stack.emplace_back(slots_[node.slots + i], entry.second + 1);
             }
         }
         return path_to(best_node);

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -22,8 +23,12 @@
 
 namespace md2 {
 
-constexpr int MAX_CELLS = 256;
+// numer kafla miesci sie w bajcie, a 254 i 255 to znaczniki w tablicach drog
+constexpr int MAX_CELLS = 254;
 constexpr int MAX_NPCS = 24;
+constexpr int MAX_OBJECTS = 64;  // `State::taken` to maska bitowa
+constexpr std::uint8_t NO_PATH = 254;
+constexpr std::uint8_t NOT_COMPUTED = 255;
 
 enum ObjKind : std::uint8_t {
     OBJ_NONE = 0,
@@ -93,6 +98,12 @@ public:
     int initial_killable = 0, initial_completion = 0;
     std::vector<int> neighbors;       // ncells * 4, -1 gdy nieprzechodni
     std::vector<std::uint64_t> los;   // bitmapa ncells x ncells
+    std::vector<std::uint8_t> object_index;  // kafel -> bit w `State::taken`
+    std::vector<std::uint8_t> move_count;    // liczba legalnych ruchow z kafla
+    std::vector<std::uint8_t> moves;         // ncells * 4, kierunki w kolejnosci regul
+    // drogi bez przeszkod: dlugosc i pierwszy krok BFS dla kazdej pary kafli
+    std::vector<std::uint8_t> path_length;
+    std::vector<std::uint8_t> bfs_step;
 
     int row_of(int cell) const { return cell / width; }
     int col_of(int cell) const { return cell % width; }
@@ -106,6 +117,13 @@ public:
         std::size_t index = static_cast<std::size_t>(from) * ncells + to;
         return (los[index >> 6] >> (index & 63)) & 1ull;
     }
+
+    std::size_t pair_index(int from, int to) const {
+        return static_cast<std::size_t>(from) * ncells + to;
+    }
+
+    // pierwszy krok A* minotaura (nikogo nie omija, wiec zalezy tylko od pary kafli)
+    int astar_step(int start, int goal) const;
 
     int sight_distance(int from, int to) const {
         int dr = row_of(from) - row_of(to);
@@ -124,6 +142,10 @@ private:
     void compute_neighbors();
     void compute_exit_distances();
     void compute_los();
+    void compute_paths();
+    int search_astar(int start, int goal) const;
+    // liczone przy pierwszym pytaniu: ewolucja co generacje buduje nowe mapy
+    mutable std::unique_ptr<std::atomic<std::uint8_t>[]> astar_cache_;
     bool sight_is_clear(int start, int end) const;
     bool line_of_sight(int start, int end) const;
 };
@@ -133,9 +155,9 @@ struct Npc {
     std::uint8_t alive;
     std::uint8_t stunned;
     std::uint8_t fancy;
-    std::int16_t cell;
-    std::int16_t hp;
-    std::int16_t power;
+    std::uint8_t cell;
+    std::int8_t hp;
+    std::int8_t power;
 };
 
 struct Metrics {
@@ -157,8 +179,15 @@ struct State {
     bool done = false;
     std::uint8_t npc_count = 0;
     Npc npcs[MAX_NPCS];
-    std::uint8_t obj[MAX_CELLS];
+    std::uint64_t taken = 0;  // zebrane skarby i mikstury (bity `Level::object_index`)
     Metrics metrics;
+
+    std::uint8_t object_at(int cell) const {
+        std::uint8_t kind = level->obj_template[cell];
+        if (kind == OBJ_NONE || (taken >> level->object_index[cell]) & 1ull) return OBJ_NONE;
+        return kind;
+    }
+    void take_object(int cell) { taken |= 1ull << level->object_index[cell]; }
 
     void reset(const Level& lvl);
     int legal_actions(ActionCode* out) const;
@@ -220,7 +249,6 @@ private:
     void move_npc(int npc_id, int destination);
     int npc_collision_damage(const Npc& npc) const;
     int next_step_bfs(int start, int goal, int actor_id) const;
-    int next_step_astar(int start, int goal) const;
 };
 
 }  // namespace md2

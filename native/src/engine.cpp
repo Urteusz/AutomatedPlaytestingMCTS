@@ -73,6 +73,15 @@ void Level::compute_neighbors() {
             if (passable(nr, nc)) neighbors[static_cast<std::size_t>(cell) * 4 + dir] = nr * width + nc;
         }
     }
+    move_count.assign(ncells, 0);
+    moves.assign(static_cast<std::size_t>(ncells) * 4, 0);
+    for (int cell = 0; cell < ncells; ++cell) {
+        for (int dir : rules.movement_dirs) {
+            if (neighbors[static_cast<std::size_t>(cell) * 4 + dir] < 0) continue;
+            moves[static_cast<std::size_t>(cell) * 4 + move_count[cell]++] =
+                static_cast<std::uint8_t>(dir);
+        }
+    }
 }
 
 void Level::compute_exit_distances() {
@@ -130,6 +139,7 @@ std::shared_ptr<Level> Level::build(const std::vector<std::string>& rows,
     if (level->ncells > MAX_CELLS) throw std::runtime_error("Map exceeds MAX_CELLS");
     level->wall.assign(level->ncells, 0);
     level->obj_template.assign(level->ncells, OBJ_NONE);
+    level->object_index.assign(level->ncells, 0);
     level->portal_link.assign(level->ncells, -1);
 
     int entrances = 0, exits = 0;
@@ -153,11 +163,15 @@ std::shared_ptr<Level> Level::build(const std::vector<std::string>& rows,
                 case 'M': level->npc_specs.push_back({NPC_MINITAUR, cell}); break;
                 default: throw std::runtime_error(std::string("Map contains unknown symbol: ") + symbol);
             }
-            if (level->obj_template[cell] != OBJ_NONE) level->object_cells.push_back(cell);
+            if (level->obj_template[cell] != OBJ_NONE) {
+                level->object_index[cell] = static_cast<std::uint8_t>(level->object_cells.size());
+                level->object_cells.push_back(cell);
+            }
         }
     }
     if (entrances != 1 || exits != 1) throw std::runtime_error("Map needs exactly one E and one X");
     if (static_cast<int>(level->npc_specs.size()) > MAX_NPCS) throw std::runtime_error("Too many NPCs");
+    if (static_cast<int>(level->object_cells.size()) > MAX_OBJECTS) throw std::runtime_error("Too many objects");
 
     for (const auto& pair : portal_pairs) {
         level->portal_link[pair.first] = pair.second;
@@ -187,12 +201,13 @@ std::shared_ptr<Level> Level::build(const std::vector<std::string>& rows,
     }
 
     level->compute_los();
+    level->compute_paths();
     return level;
 }
 
 void State::reset(const Level& lvl) {
     level = &lvl;
-    std::memcpy(obj, lvl.obj_template.data(), static_cast<std::size_t>(lvl.ncells));
+    taken = 0;
     npc_count = static_cast<std::uint8_t>(lvl.npc_specs.size());
     for (int i = 0; i < npc_count; ++i) {
         const NpcSpec& spec = lvl.npc_specs[i];
@@ -201,16 +216,16 @@ void State::reset(const Level& lvl) {
         npc.alive = 1;
         npc.stunned = 0;
         npc.fancy = 0;
-        npc.cell = static_cast<std::int16_t>(spec.cell);
+        npc.cell = static_cast<std::uint8_t>(spec.cell);
         if (spec.kind == NPC_BLOB) {
-            npc.power = static_cast<std::int16_t>(lvl.rules.blob_initial_power);
+            npc.power = static_cast<std::int8_t>(lvl.rules.blob_initial_power);
             npc.hp = npc.power;
         } else {
             npc.power = 1;
             switch (spec.kind) {
-                case NPC_GOBLIN: npc.hp = static_cast<std::int16_t>(lvl.rules.goblin_hp); break;
-                case NPC_WIZARD: npc.hp = static_cast<std::int16_t>(lvl.rules.wizard_hp); break;
-                case NPC_OGRE: npc.hp = static_cast<std::int16_t>(lvl.rules.ogre_hp); break;
+                case NPC_GOBLIN: npc.hp = static_cast<std::int8_t>(lvl.rules.goblin_hp); break;
+                case NPC_WIZARD: npc.hp = static_cast<std::int8_t>(lvl.rules.wizard_hp); break;
+                case NPC_OGRE: npc.hp = static_cast<std::int8_t>(lvl.rules.ogre_hp); break;
                 default: npc.hp = 0; break;  // minitaur nie ma HP (nie ginie)
             }
         }
@@ -234,11 +249,8 @@ int State::npc_at(int cell, int exclude_id) const {
 int State::legal_actions(ActionCode* out) const {
     if (done) return 0;
     int count = 0;
-    for (int dir : level->rules.movement_dirs) {
-        if (level->neighbors[static_cast<std::size_t>(hero) * 4 + dir] >= 0) {
-            out[count++] = static_cast<ActionCode>(dir);
-        }
-    }
+    const std::uint8_t* moves = &level->moves[static_cast<std::size_t>(hero) * 4];
+    for (int i = 0; i < level->move_count[hero]; ++i) out[count++] = moves[i];
     if (javelin_held) {
         for (int i = 0; i < npc_count; ++i) {
             if (!npcs[i].alive) continue;
@@ -338,7 +350,7 @@ void State::damage_npc(int npc_id, int amount, bool hero_credit) {
             npc.hp = npc.power;
         }
     } else {
-        npc.hp = static_cast<std::int16_t>(npc.hp - amount);
+        npc.hp = static_cast<std::int8_t>(npc.hp - amount);
     }
     if (npc.hp <= 0) {
         npc.alive = 0;
@@ -347,15 +359,15 @@ void State::damage_npc(int npc_id, int amount, bool hero_credit) {
 }
 
 void State::apply_hero_object() {
-    std::uint8_t kind = obj[hero];
+    std::uint8_t kind = object_at(hero);
     if (kind == OBJ_POTION) {
         int healed = hero_hp + level->rules.potion_heal;
         hero_hp = static_cast<std::int16_t>(healed < level->rules.hero_max_hp ? healed
                                                                              : level->rules.hero_max_hp);
-        obj[hero] = OBJ_NONE;
+        take_object(hero);
         metrics.potions += 1;
     } else if (kind == OBJ_TREASURE) {
-        obj[hero] = OBJ_NONE;
+        take_object(hero);
         metrics.treasures += 1;
     } else if (kind == OBJ_TRAP) {
         metrics.traps += 1;
@@ -389,7 +401,7 @@ void State::teleport_npc(int npc_id) {
     int destination = level->portal_link[npc.cell];
     if (destination < 0) return;
     if (destination == hero || npc_at(destination) >= 0) return;  // portal_blocked
-    npc.cell = static_cast<std::int16_t>(destination);
+    npc.cell = static_cast<std::uint8_t>(destination);
 }
 
 void State::run_npc_turn() {
@@ -456,7 +468,7 @@ void State::act_target_seeker(int npc_id, std::uint8_t preferred) {
     };
     if (level->has_los(from, hero)) consider(level->sight_distance(from, hero), 1, hero);
     for (int cell : level->object_cells) {
-        if (obj[cell] != preferred) continue;
+        if (level->obj_template[cell] != preferred || object_at(cell) == OBJ_NONE) continue;
         if (!level->has_los(from, cell)) continue;
         consider(level->sight_distance(from, cell), 0, cell);
     }
@@ -470,7 +482,7 @@ void State::act_minitaur(int npc_id) {
         resolve_npc_hero_collision(npc_id);
         return;
     }
-    move_npc_or_stay(npc_id, next_step_astar(from, hero));
+    move_npc_or_stay(npc_id, level->astar_step(from, hero));
 }
 
 void State::move_npc_or_stay(int npc_id, int next_cell) {
@@ -494,7 +506,7 @@ void State::move_npc(int npc_id, int destination) {
         }
         return;
     }
-    npc.cell = static_cast<std::int16_t>(destination);
+    npc.cell = static_cast<std::uint8_t>(destination);
     apply_npc_object(npc_id);
 }
 
@@ -505,7 +517,7 @@ void State::resolve_npc_npc_collision(int mover_id, int occupant_id) {
     damage_npc(occupant_id, mover_damage, false);
     damage_npc(mover_id, occupant_damage, false);
     if (npcs[mover_id].alive && !npcs[occupant_id].alive) {
-        npcs[mover_id].cell = static_cast<std::int16_t>(destination);
+        npcs[mover_id].cell = static_cast<std::uint8_t>(destination);
         apply_npc_object(mover_id);
     }
 }
@@ -517,20 +529,20 @@ void State::merge_blobs(int mover_id, int occupant_id) {
     int removed = survivor == mover_id ? occupant_id : mover_id;
     int power = npcs[mover_id].power + npcs[occupant_id].power;
     if (power > level->rules.blob_max_power) power = level->rules.blob_max_power;
-    npcs[survivor].power = static_cast<std::int16_t>(power);
-    npcs[survivor].hp = static_cast<std::int16_t>(power);
-    npcs[survivor].cell = static_cast<std::int16_t>(destination);
+    npcs[survivor].power = static_cast<std::int8_t>(power);
+    npcs[survivor].hp = static_cast<std::int8_t>(power);
+    npcs[survivor].cell = static_cast<std::uint8_t>(destination);
     npcs[removed].alive = 0;
 }
 
 void State::apply_npc_object(int npc_id) {
     Npc& npc = npcs[npc_id];
     if (!npc.alive) return;
-    std::uint8_t kind = obj[npc.cell];
+    std::uint8_t kind = object_at(npc.cell);
     if (kind == OBJ_POTION && npc.kind == NPC_BLOB) {
-        obj[npc.cell] = OBJ_NONE;
+        take_object(npc.cell);
     } else if (kind == OBJ_TREASURE && npc.kind == NPC_OGRE) {
-        obj[npc.cell] = OBJ_NONE;
+        take_object(npc.cell);
         npc.fancy = 1;
     } else if (kind == OBJ_TRAP) {
         damage_npc(npc_id, level->rules.trap_damage, false);
@@ -540,40 +552,92 @@ void State::apply_npc_object(int npc_id) {
 }
 
 int State::next_step_bfs(int start, int goal, int actor_id) const {
-    const int ncells = level->ncells;
-    bool blocked[MAX_CELLS] = {false};
+    int blocked_cells[MAX_NPCS + 1];
+    int blocked_count = 0;
     std::uint8_t actor_kind = npcs[actor_id].kind;
     if (actor_kind == NPC_GOBLIN || actor_kind == NPC_WIZARD) {
         for (int i = 0; i < npc_count; ++i) {
             if (i == actor_id || !npcs[i].alive) continue;
             if (npcs[i].kind != NPC_GOBLIN && npcs[i].kind != NPC_WIZARD) continue;
             if (npcs[i].cell == goal) continue;
-            blocked[npcs[i].cell] = true;
+            blocked_cells[blocked_count++] = npcs[i].cell;
         }
     }
-    if (hero != goal) blocked[hero] = true;
+    if (hero != goal) blocked_cells[blocked_count++] = hero;
 
-    int parents[MAX_CELLS];
-    for (int i = 0; i < ncells; ++i) parents[i] = -2;
-    int queue[MAX_CELLS];
+    // Przeszkoda nie blizsza niz cel nie zmienia BFS: rodzicow na drodze do celu wyznaczaja
+    // tylko kafle o mniejszej odleglosci. Wtedy wystarcza tablica policzona bez przeszkod.
+    const std::uint8_t* length = &level->path_length[level->pair_index(start, 0)];
+    bool in_the_way = false;
+    for (int i = 0; i < blocked_count; ++i) in_the_way |= length[blocked_cells[i]] < length[goal];
+    if (!in_the_way) {
+        std::uint8_t next = level->bfs_step[level->pair_index(start, goal)];
+        return next == NO_PATH ? -1 : next;
+    }
+
+    // NOT_COMPUTED = nieodwiedzony, NO_PATH = zablokowany
+    std::uint8_t parents[MAX_CELLS];
+    std::memset(parents, NOT_COMPUTED, static_cast<std::size_t>(level->ncells));
+    for (int i = 0; i < blocked_count; ++i) parents[blocked_cells[i]] = NO_PATH;
+    std::uint8_t queue[MAX_CELLS];
     int head = 0, tail = 0;
-    parents[start] = -1;
-    queue[tail++] = start;
-    while (head < tail) {
+    parents[start] = static_cast<std::uint8_t>(start);
+    queue[tail++] = static_cast<std::uint8_t>(start);
+    while (head < tail && parents[goal] == NOT_COMPUTED) {
         int current = queue[head++];
-        if (current == goal) break;
         for (int dir : level->rules.neighbor_order) {
             int neighbor = level->neighbors[static_cast<std::size_t>(current) * 4 + dir];
-            if (neighbor < 0) continue;
-            if (parents[neighbor] != -2 || blocked[neighbor]) continue;
-            parents[neighbor] = current;
-            queue[tail++] = neighbor;
+            if (neighbor < 0 || parents[neighbor] != NOT_COMPUTED) continue;
+            parents[neighbor] = static_cast<std::uint8_t>(current);
+            queue[tail++] = static_cast<std::uint8_t>(neighbor);
         }
     }
-    if (parents[goal] == -2) return -1;
+    if (parents[goal] == NOT_COMPUTED) return -1;
     int current = goal;
-    while (parents[current] != -1 && parents[current] != start) current = parents[current];
+    while (current != start && parents[current] != start) current = parents[current];
     return current;
+}
+
+void Level::compute_paths() {
+    std::size_t pairs = static_cast<std::size_t>(ncells) * ncells;
+    path_length.assign(pairs, NOT_COMPUTED);
+    bfs_step.assign(pairs, NO_PATH);
+    astar_cache_ = std::make_unique<std::atomic<std::uint8_t>[]>(pairs);
+    for (std::size_t i = 0; i < pairs; ++i) {
+        astar_cache_[i].store(NOT_COMPUTED, std::memory_order_relaxed);
+    }
+    std::vector<int> queue(ncells);
+    for (int start = 0; start < ncells; ++start) {
+        if (wall[start]) continue;
+        std::uint8_t* length = &path_length[pair_index(start, 0)];
+        std::uint8_t* step = &bfs_step[pair_index(start, 0)];
+        int head = 0, tail = 0;
+        length[start] = 0;
+        step[start] = static_cast<std::uint8_t>(start);
+        queue[tail++] = start;
+        while (head < tail) {
+            int current = queue[head++];
+            for (int dir : rules.neighbor_order) {
+                int neighbor = neighbors[static_cast<std::size_t>(current) * 4 + dir];
+                if (neighbor < 0 || length[neighbor] != NOT_COMPUTED) continue;
+                length[neighbor] = static_cast<std::uint8_t>(length[current] + 1);
+                step[neighbor] = current == start ? static_cast<std::uint8_t>(neighbor)
+                                                  : step[current];
+                queue[tail++] = neighbor;
+            }
+        }
+    }
+}
+
+int Level::astar_step(int start, int goal) const {
+    std::atomic<std::uint8_t>& cached = astar_cache_[pair_index(start, goal)];
+    std::uint8_t step = cached.load(std::memory_order_relaxed);
+    if (step == NOT_COMPUTED) {
+        int found = search_astar(start, goal);
+        step = found < 0 ? NO_PATH : static_cast<std::uint8_t>(found);
+        cached.store(step, std::memory_order_relaxed);
+    }
+    return step == NO_PATH ? -1 : step;
 }
 
 namespace {
@@ -588,11 +652,10 @@ struct HeapEntry {
 };
 }  // namespace
 
-int State::next_step_astar(int start, int goal) const {
-    const int ncells = level->ncells;
+int Level::search_astar(int start, int goal) const {
     auto manhattan = [&](int a, int b) {
-        int dr = level->row_of(a) - level->row_of(b);
-        int dc = level->col_of(a) - level->col_of(b);
+        int dr = row_of(a) - row_of(b);
+        int dc = col_of(a) - col_of(b);
         return (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
     };
     int parents[MAX_CELLS];
@@ -611,8 +674,8 @@ int State::next_step_astar(int start, int goal) const {
         frontier.pop();
         int current = entry.cell;
         if (current == goal) break;
-        for (int dir : level->rules.neighbor_order) {
-            int neighbor = level->neighbors[static_cast<std::size_t>(current) * 4 + dir];
+        for (int dir : rules.neighbor_order) {
+            int neighbor = neighbors[static_cast<std::size_t>(current) * 4 + dir];
             if (neighbor < 0) continue;
             int new_cost = costs[current] + 1;
             if (costs[neighbor] >= 0 && new_cost >= costs[neighbor]) continue;

@@ -5,8 +5,8 @@
 // dla reszty do `(0.0 - x)`. Odtwarzamy to doslownie, bo od tego zalezy, czy
 // wychodza te same liczby zmiennoprzecinkowe.
 //
-// Drzewo kompilujemy do postfiksu: formula liczy sie dla kazdego dziecka przy
-// kazdym zejsciu, wiec chodzenie po wskaznikach byloby tu najdrozszym miejscem.
+// Drzewo kompilujemy do postfiksu: formula liczy sie dla kazdego wezla na sciezce
+// propagacji, wiec chodzenie po wskaznikach byloby tu najdrozszym miejscem.
 #pragma once
 
 #include <cctype>
@@ -14,6 +14,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 namespace md2 {
 
@@ -51,29 +55,68 @@ struct Instruction {
     double value;
 };
 
-inline double protected_division(double numerator, double denominator) {
-    return denominator != 0.0 ? numerator / denominator : 1.0;
-}
+constexpr int EVAL_BATCH = 64;
 
+// Formula liczona naraz dla wielu wezlow: petle po `count` kompilator zamienia na instrukcje
+// wektorowe, a wynik kazdego dzialania jest ten sam co skalarnie (IEEE 754).
 class Program {
 public:
     std::vector<Instruction> code;
 
-    double eval(const double* terminals, double rbar) const {
-        double stack[64];
+    void finish() {
+        int depth = 0;
+        for (const Instruction& instruction : code) {
+            depth += instruction.op <= OP_RBAR ? 1 : -1;
+            if (depth > STACK) throw std::runtime_error("Formula zbyt gleboka");
+        }
+    }
+
+    // terminals[zmienna][wezel], rbar[wezel] -> out[wezel]
+    void eval(const double (*terminals)[EVAL_BATCH], const double* rbar, int count,
+              double* out) const {
+        double stack[STACK][EVAL_BATCH];
         int top = 0;
         for (const Instruction& instruction : code) {
+            if (instruction.op <= OP_RBAR) {
+                double* target = stack[top++];
+                if (instruction.op == OP_CONST) {
+                    for (int i = 0; i < count; ++i) target[i] = instruction.value;
+                } else {
+                    const double* source =
+                        instruction.op == OP_VAR ? terminals[instruction.var] : rbar;
+                    for (int i = 0; i < count; ++i) target[i] = source[i];
+                }
+                continue;
+            }
+            --top;
+            double* a = stack[top - 1];
+            const double* b = stack[top];
             switch (instruction.op) {
-                case OP_CONST: stack[top++] = instruction.value; break;
-                case OP_VAR: stack[top++] = terminals[instruction.var]; break;
-                case OP_RBAR: stack[top++] = rbar; break;
-                case OP_ADD: --top; stack[top - 1] = stack[top - 1] + stack[top]; break;
-                case OP_SUB: --top; stack[top - 1] = stack[top - 1] - stack[top]; break;
-                case OP_MUL: --top; stack[top - 1] = stack[top - 1] * stack[top]; break;
-                default: --top; stack[top - 1] = protected_division(stack[top - 1], stack[top]); break;
+                case OP_ADD: for (int i = 0; i < count; ++i) a[i] = a[i] + b[i]; break;
+                case OP_SUB: for (int i = 0; i < count; ++i) a[i] = a[i] - b[i]; break;
+                case OP_MUL: for (int i = 0; i < count; ++i) a[i] = a[i] * b[i]; break;
+                default: divide(a, b, count); break;
             }
         }
-        return stack[0];
+        for (int i = 0; i < count; ++i) out[i] = stack[0][i];
+    }
+
+private:
+    static constexpr int STACK = 64;
+
+    // dzielenie przez zero daje 1 (jak w Pythonie)
+    static void divide(double* a, const double* b, int count) {
+        int i = 0;
+#ifdef __AVX2__
+        const __m256d zero = _mm256_setzero_pd(), one = _mm256_set1_pd(1.0);
+        for (; i + 4 <= count; i += 4) {
+            __m256d denominator = _mm256_loadu_pd(b + i);
+            __m256d quotient = _mm256_div_pd(_mm256_loadu_pd(a + i), denominator);
+            __m256d is_zero = _mm256_cmp_pd(denominator, zero, _CMP_EQ_OQ);
+            _mm256_storeu_pd(a + i, _mm256_blendv_pd(quotient, one, is_zero));
+        }
+#endif
+        for (; i < count; ++i) a[i] = b[i] != 0.0 ? a[i] / b[i] : 1.0;
     }
 };
 
@@ -88,6 +131,7 @@ public:
             throw std::runtime_error("Nadmiarowe znaki w formule na pozycji " +
                                      std::to_string(parser.position_));
         }
+        program.finish();
         return program;
     }
 

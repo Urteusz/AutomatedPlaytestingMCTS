@@ -1,22 +1,32 @@
-# `native/` — silnik MD2 + MCTS w C++ dla pętli fitnessu GP
+# `native/` — silnik MD2, MCTS i środowisko PPO w C++
 
-Port tej jednej ścieżki, która w profilu kosztuje najwięcej i jest budżetowana
-**iteracjami**, a nie czasem: `gp_fitness.evaluate_playthrough`, czyli jedna
-partia jednego chromosomu na jednej mapie. To jest ta część, w której szybszy
-kod naprawdę skraca zegar.
+Port ścieżek budżetowanych **iteracjami albo krokami**, a nie czasem:
+`gp_fitness.evaluate_playthrough` (jedna partia MCTS na jednej mapie) i `rl/env.py`
+(krok środowiska PPO). Reguły, persony i mapy czyta z `data/`, niczego nie powiela.
 
-Nie rusza niczego w `src/` — to osobny moduł, ładowany albo nie.
+## Zmierzona szybkość (27.12.2026, Ryzen 7 7700, RTX 5070)
 
-## Wynik zmierzony na tej maszynie
+Jeden rdzeń, iteracje MCTS na sekundę. „Pierwsza wersja" to port sprzed optymalizacji;
+wyniki partii są w obu identyczne.
 
-| | Python (CPython 3.13) | C++ (MSVC 14.38, /O2) |
-| --- | ---: | ---: |
-| 24 partie × 2000 iteracji | 35,3 s | **0,46 s** |
-| iteracji na sekundę, 1 rdzeń | 1 028 | **79 278** |
-| pełna ewolucja (12 uruchomień × 60 000 partii), 1 rdzeń | 294 h | **3,8 h** |
-| pełna ewolucja, 12–14 workerów | 14,6 h (zmierzone) | **~11 min** |
+| Zestaw | pierwsza wersja | obecna | zysk |
+| --- | ---: | ---: | ---: |
+| formuły GP, 2 tys. iteracji (fitness) | 111 600 | 598 900 | ×5,4 |
+| formuły GP części A, 2 tys. iteracji | 121 700 | 624 000 | ×5,1 |
+| formuły GP, 50 tys. iteracji | 8 700 | 59 000 | ×6,8 |
+| UCB1, 2 tys. iteracji | 238 000 | 874 000 | ×3,7 |
+| UCB1, 300 tys. iteracji | 308 000 | 642 000 | ×2,1 |
 
-**Przyspieszenie ×77.** Powtórz u siebie: `python native/bench.py`.
+Python na formułach GP (12 partii po 2 tys. iteracji): 1 057 iteracji/s wobec 384 233 w C++,
+czyli ×364 (pomiar przy obciążonej maszynie, obie strony w tych samych warunkach).
+
+Trening PPO: 1 874 kroków/s ze środowiskiem w Pythonie (12 procesów) i 2 818 w C++ (jeden
+proces). W C++ resztę czasu bierze PyTorch. Większy zysk daje to, że rdzenie są wolne:
+cztery treningi naraz dają razem ok. 4 700 kroków/s, a obok liczy się ewolucja GP.
+
+Skąd zysk: tablice najkrótszych ścieżek i ruchów A\* liczone raz na mapę, stan gry
+z maską bitową obiektów, węzły w blokach pamięci bez alokacji na węzeł, zapamiętana ocena
+dziecka i wsadowe liczenie formuły (AVX2) w propagacji.
 
 ## Budowa
 
@@ -37,45 +47,23 @@ Wymaga kompilatora z C++17 — na Windows Visual Studio Build Tools.
 python native/difftest.py
 ```
 
-Test różnicowy ma trzy poziomy, od najtańszego do rozstrzygającego:
+Test różnicowy, od najtańszego do rozstrzygającego:
 
-1. **generator losowy** — `randbelow` z C++ wobec `random.Random(seed)._randbelow`
-   z CPythona, 8 zakresów × 6 seedów × 200 losowań;
-2. **silnik** — te same sekwencje akcji odegrane po obu stronach, porównanie
-   stanu po **każdym** kroku: pozycja, HP, wszystkie metryki, pozycje żywych NPC;
-   11 map × 20 przebiegów × 120 kroków;
-3. **cała partia** — `evaluate_playthrough` po obu stronach: fitness, główna
-   metryka, liczba iteracji i **odegrana sekwencja akcji co do akcji**.
+1. **generator losowy**: `randbelow` z C++ wobec `random.Random(seed)._randbelow`,
+2. **silnik**: te same losowe akcje po obu stronach, porównanie stanu po **każdym** kroku
+   (14 map × 20 przebiegów),
+3. **cała partia**: `evaluate_playthrough` po obu stronach dla GP, UCB1 i budżetu w krokach;
+   użyteczność na dokładną równość `float` i **odegrana sekwencja akcji co do akcji**.
 
-Poziom 3 jest rozstrzygający: identyczna sekwencja akcji oznacza, że zgadza się
-losowanie, reguły gry, selekcja, ekspansja, rollout i backpropagacja naraz.
+Identyczna sekwencja akcji oznacza, że zgadza się losowanie, reguły, selekcja, ekspansja,
+rollout i propagacja naraz. Środowisko PPO sprawdza `tests/rl/test_native_vec.py`:
+obserwacja, maska, nagroda i koniec epizodu po każdym kroku. Stan na 27.12.2026: wszystko
+zgodne.
 
-Stan na 2026-09-20: **wszystkie trzy przechodzą**, a rozszerzony przebieg
-(176 partii — 11 map × 8 formuł × 2 seedy × 2000 iteracji, formuły eq. 6–9
-artykułu i nasze wyewoluowane) dał **0 rozjazdów**, przy porównaniu `utility`
-na dokładną równość `float`, nie na tolerancję.
+## Kto z tego korzysta
 
-Po co ten rygor: wcześniejsze „×195" w notatkach projektu pochodziło z lustra
-w C#, które liczyło **mniej pracy** niż silnik. Bez testu różnicowego port
-powtórzyłby ten sam błąd, tylko drożej.
-
-## Podpięcie pod ewolucję
-
-Sygnatura i klucze wyniku są identyczne z `domain.gp_fitness.evaluate_playthrough`,
-więc podmiana to jeden import w `src/minidungeons/cli/evolve.py`:
-
-```python
-# było
-from minidungeons.domain.gp_fitness import evaluate_playthrough
-# jest
-import sys; sys.path.insert(0, str(PROJECT_ROOT / "native"))
-from mdnative import evaluate_playthrough
-```
-
-`run_in_pool` pickluje funkcję przez referencję (moduł + nazwa), a `sys.path`
-dziedziczy się do procesów potomnych, więc workery zaimportują ten sam moduł.
-Reszty `evolve.py` nie trzeba ruszać — zadania są krotkami pozycyjnymi w tej
-samej kolejności.
+`run.py ewolucja` (`evolve_native.py`), `mcts-natywny`, `wybor`, `ppo-trening` (`--engine
+native`, domyślnie) i `czesc-b`. Wyniki części A przy 300 s na partię liczył Python.
 
 ## Co jest w środku
 
@@ -85,7 +73,8 @@ samej kolejności.
 | `src/engine.hpp/.cpp` | reguły MD2: ruch, kolizje, potwory, portale, pułapki, LOS, BFS/A\* |
 | `src/expr.hpp` | parser formuł z priorytetami Pythona + ewaluator postfiksowy |
 | `src/mcts.hpp` | drzewo, selekcja, rollout, backpropagacja, trzy warianty sekwencji awaryjnej |
-| `src/module.cpp` | granica pybind11 — **jedno przejście na partię** |
+| `src/rl_env.hpp` | środowisko PPO: obserwacja, nagroda, tarcza, maska pętli |
+| `src/module.cpp` | granica pybind11 — **jedno przejście na partię** (PPO: na krok 12 środowisk) |
 | `mdnative.py` | wrapper: czyta `data/rules/` i `data/maps/`, buduje `Level` raz na mapę |
 
 Dwie decyzje, które dają większość zysku:
@@ -104,12 +93,10 @@ kolejność dałaby inny ostatni bit.
 
 ## Ograniczenia
 
-* **Mapa do 256 kafli i 24 NPC** (`MAX_CELLS`, `MAX_NPCS` w `engine.hpp`).
-  Największa mapa benchmarku ma 220 kafli i 12 NPC. Przy większej mapie moduł
-  rzuca wyjątek, nie liczy po cichu źle.
-* **To jest port dla budżetu iteracyjnego.** Tryb czasowy działa, ale węzeł waży
-  ~850 B, więc 300 s przy 80 tys. iteracji/s to miliony węzłów i kilka GB na
-  workera. Do przebiegów Tabeli II albo ogranicz budżet węzłami, albo zostań
-  przy Pythonie — tam i tak ścianą jest limit 300 s, nie szybkość kodu.
+* **Mapa do 254 kafli, 24 NPC i 64 obiektów** (`MAX_CELLS`, `MAX_NPCS`, `MAX_OBJECTS`
+  w `engine.hpp`). Największa mapa benchmarku ma 220 kafli i 12 NPC. Przy większej mapie
+  moduł rzuca wyjątek, nie liczy po cichu źle.
+* Wymaga procesora z AVX2 (`setup.py`).
+* Środowisko PPO nie ma kompasu ani wariantów reguł; do nich jest `--engine python`.
 * Budżet czasowy jest z natury nieodtwarzalny — tak samo jak w Pythonie.
   Fitness GP liczy się na iteracjach właśnie dlatego.
